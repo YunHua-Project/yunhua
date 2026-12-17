@@ -3,6 +3,7 @@
 #include "ai/AiTypes.h"
 #include "algo/AutoColorOps.h"
 #include "algo/ColorGradingOps.h"
+#include "algo/LayerExtractionOps.h"
 #include "editor_kit/tools/ToolId.h"
 #include "io/ImageExportService.h"
 #include "io/ProjectSerializer.h"
@@ -83,6 +84,8 @@ public:
     void syncAiSettingsFromStore();
     void triggerAiRestore();
     void applyAutoColorCalibrationResult(const algo::AutoColorCalibrationResult& result);
+    bool executeLayerExtraction(const algo::LayerExtractionParams& params, QString* errorOut = nullptr);
+    bool executeBatchColorExtraction(const algo::LayerExtractionParams& baseParams, QString* errorOut = nullptr);
 
 signals:
     void returnHomeRequested();

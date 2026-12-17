@@ -16,6 +16,8 @@ add_library(yunhua_algo STATIC
     ColorRangeOps.cpp
     HealingOps.h
     HealingOps.cpp
+    LayerExtractionOps.h
+    LayerExtractionOps.cpp
     SelectionOps.h
     SelectionOps.cpp
     TransformOps.h

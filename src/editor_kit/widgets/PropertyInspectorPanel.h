@@ -2,6 +2,7 @@
 
 #include "algo/AutoColorOps.h"
 #include "algo/ColorGradingOps.h"
+#include "algo/LayerExtractionOps.h"
 #include "editor_kit/tools/ToolId.h"
 
 #include <QRect>
@@ -79,6 +80,11 @@ public:
     void setColorGradingHistogram(const std::array<int, 256>& histogram);
     QString selectedColorGradingLayerId() const { return m_cgSelectedLayerId; }
 
+    // 分层提取（古画影调 / 色彩 / 病害多维分层）面板状态同步接口
+    void setLayerExtractStatus(const QString& text, bool isError = false);
+    void setLayerExtractBusy(bool busy);
+    algo::LayerExtractionParams currentLayerExtractParams(algo::LayerExtractionKind kind) const;
+
     void setActiveTool(ToolId id);
     ToolId activeTool() const noexcept { return m_activeTool; }
 
@@ -117,6 +123,10 @@ signals:
     void colorGradingBakeRequested();
     void colorGradingClearRequested();
 
+    // 分层提取面板交互信号
+    void layerExtractRequested(const yh::algo::LayerExtractionParams& params);
+    void layerExtractAllColorsRequested(const yh::algo::LayerExtractionParams& baseParams);
+
 private:
     QWidget* createEmptyPage();
     QWidget* createMovePage();
@@ -125,6 +135,7 @@ private:
     QWidget* createCloneStampPage();
     QWidget* createSpotHealingPage();
     QWidget* createAiRestorePage();
+    QWidget* createLayerExtractPage();
     QWidget* createAutoColorPage();
     QWidget* createManualColorPage();
     QWidget* createEyedropperPage();
@@ -340,6 +351,15 @@ private:
     QCheckBox* m_cropDeletePixelsCheck = nullptr;
     QCheckBox* m_cropThirdsCheck = nullptr;
     bool m_syncingCrop = false;
+
+    // 分层提取属性控件
+    QComboBox* m_extractSourceCombo = nullptr;
+    QSlider* m_extractSensSlider = nullptr;
+    QLabel* m_extractSensValueLabel = nullptr;
+    QSlider* m_extractSoftSlider = nullptr;
+    QLabel* m_extractSoftValueLabel = nullptr;
+    QLabel* m_extractStatusLabel = nullptr;
+    std::vector<QPushButton*> m_extractActionButtons;
 
     // 图层/组属性区控件
     QWidget* m_layerSection = nullptr;

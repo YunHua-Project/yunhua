@@ -70,6 +70,12 @@ public:
     // 导出全分辨率图像时按需执行 Level-0 多线程合成
     CompositeBuffer compositeFullResolution(const Document& doc) const;
 
+    // 合成全分辨率画布（或当前活动图层）为稀疏分块 PaintDevice（单层无偏移零拷贝快路径，供分层提取使用）
+    std::shared_ptr<core::PaintDevice> compositeFullToDevice(
+        const Document& doc,
+        bool activeLayerOnly = false,
+        bool applyPostEffects = true) const;
+
     // 多线程直读分块零拷贝计算「色彩范围」选区（1GB+ 大图毫秒级完成，全零块跳过、全选块 COW 共享）
     algo::SelectionMaskResult buildColorRangeMask(
         const Document& doc,

@@ -460,6 +460,102 @@ CompositeBuffer DocumentProjection::compositeFullResolution(const Document& doc)
         /*exactColorGrading=*/true);
 }
 
+std::shared_ptr<core::PaintDevice> DocumentProjection::compositeFullToDevice(
+    const Document& doc,
+    bool activeLayerOnly,
+    bool applyPostEffects) const
+{
+    const QSize canvasSize = doc.canvasSize();
+    auto outDev = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+    if (!canvasSize.isValid() || canvasSize.isEmpty()) {
+        return outDev;
+    }
+
+    const bool needAutoColor = applyPostEffects && doc.hasActiveAutoColorPreview();
+    const bool needColorGrading = applyPostEffects && doc.hasActiveColorGrading();
+    const bool needPost = needAutoColor || needColorGrading;
+
+    if (activeLayerOnly) {
+        auto group = doc.activeGroup();
+        auto layer = doc.activeLayer();
+        if (!group || !layer || layer->type() != LayerType::Raster || !layer->hasVisualContent()) {
+            return outDev;
+        }
+        const auto* raster = static_cast<const RasterLayer*>(layer.get());
+        auto srcDev = raster->paintDeviceForRead();
+        if (!srcDev || srcDev->allocatedTileCount() == 0) {
+            return outDev;
+        }
+        const QPoint totalOff = group->offset() + raster->offset();
+        const float op = raster->opacity();
+        if (totalOff.isNull() && op >= 0.9999f && !needPost) {
+            return srcDev->cloneShallow();
+        }
+
+        const int w = canvasSize.width();
+        const int h = canvasSize.height();
+        constexpr int kBandH = core::kTileSize;
+        std::vector<std::uint8_t> bandBuf(static_cast<std::size_t>(w) * kBandH * 4U);
+        for (int y = 0; y < h; y += kBandH) {
+            const int curH = std::min(kBandH, h - y);
+            const QRect bandRect(0, y, w, curH);
+            srcDev->readRect(bandRect.translated(-totalOff), bandBuf.data(), w * 4);
+            if (op < 0.9999f) {
+                for (int r = 0; r < curH; ++r) {
+                    std::uint8_t* p = bandBuf.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(w) * 4U;
+                    for (int i = 0; i < w * 4; ++i) {
+                        p[i] = static_cast<std::uint8_t>(std::lround(p[i] * op));
+                    }
+                }
+            }
+            if (needAutoColor) {
+                const auto& prev = doc.autoColorPreview();
+                algo::applyAutoColorLutToRgba8Premul(bandBuf.data(), w, curH, w * 4, prev.lut, prev.strength01);
+            }
+            if (needColorGrading) {
+                algo::applyColorGradingStackToRgba8Premul(bandBuf.data(), w, curH, w * 4, doc.colorGradingStack());
+            }
+            outDev->writeRect(bandRect, bandBuf.data(), w * 4);
+        }
+        return outDev;
+    }
+
+    const std::vector<GroupRenderNode> groups = collectVisibleGroups(doc, 0, 1.0);
+    if (groups.empty()) {
+        return outDev;
+    }
+
+    // 单层零偏移无后效：O(N_tiles) 零像素拷贝快路径（1GB 大图 < 1ms！）
+    if (!needPost
+        && groups.size() == 1
+        && groups[0].layers.size() == 1
+        && groups[0].opacity >= 0.9999f
+        && groups[0].layers[0].opacity >= 0.9999f
+        && groups[0].layers[0].blendMode == algo::BlendMode::Normal
+        && groups[0].layers[0].scaledOffset.isNull()
+        && (groups[0].passThrough || groups[0].blendMode == algo::BlendMode::Normal)) {
+        return groups[0].layers[0].device->cloneShallow();
+    }
+
+    const int w = canvasSize.width();
+    const int h = canvasSize.height();
+    constexpr int kBandH = core::kTileSize;
+    for (int y = 0; y < h; y += kBandH) {
+        const int curH = std::min(kBandH, h - y);
+        const QRect bandRect(0, y, w, curH);
+        const CompositeBuffer band = compositeLevelRegion(
+            doc,
+            0,
+            bandRect,
+            applyPostEffects,
+            /*exactColorGrading=*/true);
+        if (!band.isEmpty()) {
+            outDev->writeRect(bandRect, band.pixels.data(), band.bytesPerLine());
+        }
+    }
+    return outDev;
+}
+
 CompositeBuffer DocumentProjection::compositeSampleRegion(
     const Document& doc,
     SampleScope scope,

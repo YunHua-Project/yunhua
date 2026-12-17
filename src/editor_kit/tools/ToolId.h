@@ -12,6 +12,7 @@ enum class ToolId {
     CloneStamp,
     SpotHealing,
     AiAutoRestore,
+    LayerExtract,
     AutoColor,
     ManualColor,
     Eyedropper,
@@ -34,6 +35,8 @@ inline QString toolDisplayName(ToolId id)
         return QStringLiteral("污点修复画笔");
     case ToolId::AiAutoRestore:
         return QStringLiteral("AI 自动修复");
+    case ToolId::LayerExtract:
+        return QStringLiteral("分层提取");
     case ToolId::AutoColor:
         return QStringLiteral("自动校色");
     case ToolId::ManualColor:

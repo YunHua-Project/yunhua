@@ -188,6 +188,7 @@ PropertyInspectorPanel::PropertyInspectorPanel(QWidget* parent)
     registerPage(ToolId::CloneStamp, createCloneStampPage());
     registerPage(ToolId::SpotHealing, createSpotHealingPage());
     registerPage(ToolId::AiAutoRestore, createAiRestorePage());
+    registerPage(ToolId::LayerExtract, createLayerExtractPage());
     registerPage(ToolId::AutoColor, createAutoColorPage());
     registerPage(ToolId::ManualColor, createManualColorPage());
     registerPage(ToolId::Eyedropper, createEyedropperPage());
@@ -2683,6 +2684,235 @@ QWidget* PropertyInspectorPanel::createManualColorPage()
     syncColorGradingActionStates();
     layout->addStretch(1);
     return page;
+}
+
+QWidget* PropertyInspectorPanel::createLayerExtractPage()
+{
+    auto* page = new QWidget(m_pages);
+    page->setObjectName(QStringLiteral("layerExtractPage"));
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(10, 10, 10, 10);
+    layout->setSpacing(9);
+
+    layout->addWidget(createSectionTitle(QStringLiteral("分层提取"), page));
+
+    auto makeSubTitle = [page](const QString& text) {
+        auto* lbl = new QLabel(text, page);
+        lbl->setStyleSheet(QStringLiteral(
+            "color: #BDBDBD; font-size: 11px; font-weight: 600; padding-top: 2px; background: transparent;"));
+        return lbl;
+    };
+
+    // 1. 公共参数（提取来源、灵敏度、边缘柔和度）
+    auto* srcRow = new QHBoxLayout();
+    srcRow->setContentsMargins(0, 0, 0, 0);
+    srcRow->setSpacing(6);
+    auto* srcLbl = new QLabel(QStringLiteral("提取来源"), page);
+    srcLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_extractSourceCombo = new QComboBox(page);
+    m_extractSourceCombo->setObjectName(QStringLiteral("layerExtractSourceCombo"));
+    m_extractSourceCombo->addItem(QStringLiteral("合并可见图层 (推荐)"));
+    m_extractSourceCombo->addItem(QStringLiteral("仅当前活动图层"));
+    srcRow->addWidget(srcLbl);
+    srcRow->addWidget(m_extractSourceCombo, 1);
+    layout->addLayout(srcRow);
+
+    auto makeLabeledSlider = [page](
+                                 const QString& title,
+                                 const QString& objName,
+                                 int initVal,
+                                 QSlider*& sliderOut,
+                                 QLabel*& valueOut) {
+        auto* box = new QWidget(page);
+        auto* v = new QVBoxLayout(box);
+        v->setContentsMargins(0, 0, 0, 0);
+        v->setSpacing(3);
+
+        auto* top = new QHBoxLayout();
+        top->setContentsMargins(0, 0, 0, 0);
+        auto* tLbl = new QLabel(title, box);
+        tLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+        valueOut = new QLabel(QStringLiteral("%1%").arg(initVal), box);
+        valueOut->setStyleSheet(QStringLiteral("color: #9E9E9E; font-size: 11px; background: transparent;"));
+        top->addWidget(tLbl);
+        top->addStretch(1);
+        top->addWidget(valueOut);
+
+        sliderOut = new QSlider(Qt::Horizontal, box);
+        sliderOut->setObjectName(objName);
+        sliderOut->setRange(0, 100);
+        sliderOut->setValue(initVal);
+        QObject::connect(sliderOut, &QSlider::valueChanged, valueOut, [valueOut](int val) {
+            valueOut->setText(QStringLiteral("%1%").arg(val));
+        });
+
+        v->addLayout(top);
+        v->addWidget(sliderOut);
+        return box;
+    };
+
+    layout->addWidget(makeLabeledSlider(
+        QStringLiteral("灵敏度 / 容差"),
+        QStringLiteral("layerExtractSensitivitySlider"),
+        50,
+        m_extractSensSlider,
+        m_extractSensValueLabel));
+
+    layout->addWidget(makeLabeledSlider(
+        QStringLiteral("边缘柔和度"),
+        QStringLiteral("layerExtractSoftnessSlider"),
+        35,
+        m_extractSoftSlider,
+        m_extractSoftValueLabel));
+
+    m_extractActionButtons.clear();
+
+    auto makeExtractBtn = [this, page](
+                              algo::LayerExtractionKind kind,
+                              const char* objName,
+                              const QString& accentHex = QString()) -> QPushButton* {
+        auto* btn = new QPushButton(algo::layerExtractionButtonLabel(kind), page);
+        btn->setObjectName(QString::fromLatin1(objName));
+        btn->setFixedHeight(27);
+        btn->setCursor(Qt::PointingHandCursor);
+        if (!accentHex.isEmpty()) {
+            btn->setStyleSheet(QStringLiteral(
+                "QPushButton {"
+                "  background-color: #363636; color: #E2E2E2;"
+                "  border: 1px solid #4D4D4D; border-left: 3px solid %1;"
+                "  border-radius: 3px; padding: 0 5px; font-size: 11px; text-align: left;"
+                "}"
+                "QPushButton:hover { background-color: #444444; border-color: #626262; border-left-color: %1; }"
+                "QPushButton:pressed { background-color: #2E4864; }"
+                "QPushButton:disabled { color: #777777; background-color: #2D2D2D; }")
+                                   .arg(accentHex));
+        } else {
+            btn->setStyleSheet(QStringLiteral(
+                "QPushButton {"
+                "  background-color: #363636; color: #E2E2E2;"
+                "  border: 1px solid #4D4D4D; border-radius: 3px; padding: 0 4px; font-size: 11px;"
+                "}"
+                "QPushButton:hover { background-color: #444444; border-color: #626262; }"
+                "QPushButton:pressed { background-color: #2E4864; }"
+                "QPushButton:disabled { color: #777777; background-color: #2D2D2D; }"));
+        }
+        connect(btn, &QPushButton::clicked, this, [this, kind]() {
+            emit layerExtractRequested(currentLayerExtractParams(kind));
+        });
+        m_extractActionButtons.push_back(btn);
+        return btn;
+    };
+
+    // 2. 影调分层（3 项）
+    layout->addWidget(makeSubTitle(QStringLiteral("影调分层")));
+    auto* toneGrid = new QGridLayout();
+    toneGrid->setContentsMargins(0, 0, 0, 0);
+    toneGrid->setHorizontalSpacing(5);
+    toneGrid->setVerticalSpacing(5);
+    toneGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Grayscale, "extractBtn_Grayscale", QStringLiteral("#9E9E9E")), 0, 0);
+    toneGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Shadows, "extractBtn_Shadows", QStringLiteral("#4A4A4A")), 0, 1);
+    toneGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Highlights, "extractBtn_Highlights", QStringLiteral("#EAEAEA")), 0, 2);
+    layout->addLayout(toneGrid);
+
+    // 3. 色彩 / 颜料分层（8 项 + 一键全部分色）
+    layout->addWidget(makeSubTitle(QStringLiteral("色彩 / 颜料分层")));
+    auto* colorGrid = new QGridLayout();
+    colorGrid->setContentsMargins(0, 0, 0, 0);
+    colorGrid->setHorizontalSpacing(6);
+    colorGrid->setVerticalSpacing(5);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Red, "extractBtn_Red", QStringLiteral("#D94A4A")), 0, 0);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Orange, "extractBtn_Orange", QStringLiteral("#D9893B")), 0, 1);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Yellow, "extractBtn_Yellow", QStringLiteral("#D9C54A")), 1, 0);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Green, "extractBtn_Green", QStringLiteral("#4FA866")), 1, 1);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Cyan, "extractBtn_Cyan", QStringLiteral("#3EA8B5")), 2, 0);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Blue, "extractBtn_Blue", QStringLiteral("#4A7FD9")), 2, 1);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Purple, "extractBtn_Purple", QStringLiteral("#9A63C9")), 3, 0);
+    colorGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::White, "extractBtn_White", QStringLiteral("#F0F0F0")), 3, 1);
+    layout->addLayout(colorGrid);
+
+    auto* allColorsBtn = new QPushButton(QStringLiteral("一键提取全部色彩层 (8 色)"), page);
+    allColorsBtn->setObjectName(QStringLiteral("extractAllColorsButton"));
+    allColorsBtn->setFixedHeight(28);
+    allColorsBtn->setCursor(Qt::PointingHandCursor);
+    allColorsBtn->setStyleSheet(QStringLiteral(
+        "QPushButton {"
+        "  background-color: #365270; color: #F0F0F0;"
+        "  border: 1px solid #4D749E; border-radius: 3px; font-size: 11px; font-weight: 500;"
+        "}"
+        "QPushButton:hover { background-color: #416386; }"
+        "QPushButton:pressed { background-color: #2B425B; }"
+        "QPushButton:disabled { color: #888888; background-color: #2E3740; border-color: #3E4852; }"));
+    connect(allColorsBtn, &QPushButton::clicked, this, [this]() {
+        emit layerExtractAllColorsRequested(currentLayerExtractParams(algo::LayerExtractionKind::Red));
+    });
+    m_extractActionButtons.push_back(allColorsBtn);
+    layout->addWidget(allColorsBtn);
+
+    // 4. 病害与主体分层（7 项）
+    layout->addWidget(makeSubTitle(QStringLiteral("病害与主体分层")));
+    auto* defectGrid = new QGridLayout();
+    defectGrid->setContentsMargins(0, 0, 0, 0);
+    defectGrid->setHorizontalSpacing(6);
+    defectGrid->setVerticalSpacing(5);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Creases, "extractBtn_Creases"), 0, 0);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Missing, "extractBtn_Missing"), 0, 1);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Cracks, "extractBtn_Cracks"), 1, 0);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Stains, "extractBtn_Stains"), 1, 1);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Damage, "extractBtn_Damage"), 2, 0);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Subject, "extractBtn_Subject"), 2, 1);
+    defectGrid->addWidget(makeExtractBtn(algo::LayerExtractionKind::Biological, "extractBtn_Biological"), 3, 0, 1, 2);
+    layout->addLayout(defectGrid);
+
+    m_extractStatusLabel = new QLabel(QStringLiteral("点击上方按钮自动提取并在当前组内新建图层。"), page);
+    m_extractStatusLabel->setObjectName(QStringLiteral("layerExtractStatusLabel"));
+    m_extractStatusLabel->setWordWrap(true);
+    m_extractStatusLabel->setStyleSheet(QStringLiteral("color: #9A9A9A; font-size: 11px; background: transparent;"));
+    layout->addWidget(m_extractStatusLabel);
+
+    layout->addStretch(1);
+    return page;
+}
+
+void PropertyInspectorPanel::setLayerExtractStatus(const QString& text, bool isError)
+{
+    if (!m_extractStatusLabel) {
+        return;
+    }
+    m_extractStatusLabel->setText(text);
+    m_extractStatusLabel->setStyleSheet(isError
+                                            ? QStringLiteral("color: #E07A7A; font-size: 11px; background: transparent;")
+                                            : QStringLiteral("color: #8FC49A; font-size: 11px; background: transparent;"));
+}
+
+void PropertyInspectorPanel::setLayerExtractBusy(bool busy)
+{
+    for (QPushButton* btn : m_extractActionButtons) {
+        if (btn) {
+            btn->setEnabled(!busy);
+        }
+    }
+    if (m_extractSourceCombo) {
+        m_extractSourceCombo->setEnabled(!busy);
+    }
+    if (m_extractSensSlider) {
+        m_extractSensSlider->setEnabled(!busy);
+    }
+    if (m_extractSoftSlider) {
+        m_extractSoftSlider->setEnabled(!busy);
+    }
+}
+
+algo::LayerExtractionParams PropertyInspectorPanel::currentLayerExtractParams(algo::LayerExtractionKind kind) const
+{
+    algo::LayerExtractionParams params;
+    params.kind = kind;
+    params.source = (m_extractSourceCombo && m_extractSourceCombo->currentIndex() == 1)
+        ? algo::LayerExtractionSource::ActiveLayerOnly
+        : algo::LayerExtractionSource::MergedVisible;
+    params.sensitivity = m_extractSensSlider ? m_extractSensSlider->value() : 50;
+    params.softness = m_extractSoftSlider ? m_extractSoftSlider->value() : 35;
+    params.applyPostEffects = true;
+    return params;
 }
 
 QWidget* PropertyInspectorPanel::createEyedropperPage()

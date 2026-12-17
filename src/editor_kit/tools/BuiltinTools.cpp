@@ -39,6 +39,7 @@ void registerDefaultEditorTools(ToolManager& manager)
     manager.registerTool(std::make_unique<CloneStampTool>());
     manager.registerTool(std::make_unique<SpotHealingTool>());
     manager.registerTool(std::make_unique<AiRestoreTool>());
+    manager.registerTool(std::make_unique<StubTool>(ToolId::LayerExtract, Qt::ArrowCursor));
     manager.registerTool(std::make_unique<AutoColorTool>());
     manager.registerTool(std::make_unique<StubTool>(ToolId::ManualColor, Qt::ArrowCursor));
     manager.registerTool(std::make_unique<StubTool>(ToolId::Eyedropper, Qt::CrossCursor));

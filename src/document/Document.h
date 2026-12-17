@@ -301,6 +301,10 @@ public:
         const QSize& imageSize,
         const std::uint8_t* rgba8Premul,
         int strideBytes);
+    // 将后台提取构建好的一个或多个栅格图层原子插入当前活动组（支持单步撤销/重做）
+    std::vector<QUuid> addExtractedRasterLayers(
+        std::vector<std::shared_ptr<RasterLayer>> layers,
+        const QString& historyLabel = QStringLiteral("分层提取"));
     QUuid duplicateActiveLayer();
     bool removeActiveLayerOrGroup();
 
@@ -350,6 +354,7 @@ signals:
 private:
     friend class AddGroupCommand;
     friend class AddLayerCommand;
+    friend class AddBatchLayersCommand;
     friend class RemoveLayerCommand;
     friend class RemoveGroupCommand;
     friend class ResizeCanvasCommand;

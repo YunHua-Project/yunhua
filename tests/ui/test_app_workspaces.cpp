@@ -80,6 +80,7 @@ private slots:
     void colorGradingToolRenamedPanelWidgetsAndBakeUiWorkflow();
     void projectSaveSaveAsAndReopenUiWorkflow();
     void exportImageDialogAndWorkspaceWorkflow();
+    void layerExtractionToolInspectorAndActiveGroupUiWorkflow();
 };
 
 void TestAppWorkspaces::homeWorkspaceLayoutAndTexts()
@@ -1809,6 +1810,114 @@ void TestAppWorkspaces::exportImageDialogAndWorkspaceWorkflow()
     // 导出图像不影响文档未保存状态与工程路径
     QVERIFY(doc->filePath().isEmpty());
     QVERIFY(!doc->isModified());
+}
+
+void TestAppWorkspaces::layerExtractionToolInspectorAndActiveGroupUiWorkflow()
+{
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* painting = shell.paintingWorkspace();
+    auto* doc = painting->document();
+    auto* inspector = painting->propertyInspector();
+
+    // 1. 校验工具栏与菜单中已注册「分层提取」入口
+    auto* toolBtn = painting->findChild<QPushButton*>(QStringLiteral("layerExtractToolButton"));
+    auto* menuAct = shell.menuBar()->findChild<QAction*>(QStringLiteral("layerExtractMenuAction"));
+    QVERIFY(toolBtn != nullptr);
+    QVERIFY(menuAct != nullptr);
+    QCOMPARE(toolBtn->text(), QStringLiteral("分层提取"));
+
+    toolBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(painting->toolManager()->activeToolId(), yh::editor::ToolId::LayerExtract);
+
+    // 2. 校验全部 18 项图一提取按钮及一键全部分色按钮均已在属性面板就位
+    const char* expectedBtnNames[] = {
+        "extractBtn_Grayscale",
+        "extractBtn_Shadows",
+        "extractBtn_Highlights",
+        "extractBtn_Red",
+        "extractBtn_Orange",
+        "extractBtn_Yellow",
+        "extractBtn_Green",
+        "extractBtn_Cyan",
+        "extractBtn_Blue",
+        "extractBtn_Purple",
+        "extractBtn_White",
+        "extractBtn_Creases",
+        "extractBtn_Missing",
+        "extractBtn_Cracks",
+        "extractBtn_Stains",
+        "extractBtn_Damage",
+        "extractBtn_Subject",
+        "extractBtn_Biological",
+        "extractAllColorsButton",
+    };
+    for (const char* objName : expectedBtnNames) {
+        QVERIFY2(inspector->findChild<QPushButton*>(QString::fromLatin1(objName)) != nullptr, objName);
+    }
+
+    // 3. 载入红/绿/蓝/绢底四区域测试画作，点击「提取红色」与「提取绿色」连续在当前活动组内新建图层
+    constexpr int w = 160;
+    constexpr int h = 120;
+    std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * h * 4U, 255);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            std::uint8_t* p = px.data() + (static_cast<std::size_t>(y) * w + x) * 4U;
+            if (x < 40) {
+                p[0] = 210; p[1] = 45; p[2] = 40; p[3] = 255; // 红
+            } else if (x < 80) {
+                p[0] = 52; p[1] = 162; p[2] = 74; p[3] = 255; // 绿
+            } else if (x < 120) {
+                p[0] = 44; p[1] = 92; p[2] = 200; p[3] = 255; // 蓝
+            } else {
+                p[0] = 186; p[1] = 138; p[2] = 78; p[3] = 255; // 橙黄绢底
+            }
+        }
+    }
+    doc->loadFromRasterPixels(QSize(w, h), QStringLiteral("测试绢画"), QString(), px.data(), w * 4);
+    const QUuid activeGrpId = doc->activeGroupId();
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
+
+    auto* redBtn = inspector->findChild<QPushButton*>(QStringLiteral("extractBtn_Red"));
+    auto* greenBtn = inspector->findChild<QPushButton*>(QStringLiteral("extractBtn_Green"));
+    auto* allColorsBtn = inspector->findChild<QPushButton*>(QStringLiteral("extractAllColorsButton"));
+    QVERIFY(redBtn && greenBtn && allColorsBtn);
+
+    redBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->activeGroupId(), activeGrpId);
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(2));
+    QCOMPARE(doc->activeLayer()->name(), QStringLiteral("红色提取"));
+
+    // 核对新建「红色提取」层保留红区原图像素且非红区透明
+    auto redLayer = std::static_pointer_cast<yh::doc::RasterLayer>(doc->activeLayer());
+    std::uint8_t checkPx[4] = {};
+    redLayer->paintDeviceForRead()->readRect(QRect(20, 60, 1, 1), checkPx, 4);
+    QVERIFY(checkPx[3] >= 230 && checkPx[0] > 180);
+    redLayer->paintDeviceForRead()->readRect(QRect(60, 60, 1, 1), checkPx, 4);
+    QCOMPARE(checkPx[3], static_cast<std::uint8_t>(0));
+
+    // 连续点击「提取绿色」也应在同一活动组内正确提取并新建图层
+    greenBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->activeGroupId(), activeGrpId);
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(3));
+    QCOMPARE(doc->activeLayer()->name(), QStringLiteral("绿色提取"));
+
+    // 点击「一键提取全部色彩层」并验证单步撤销全部回退
+    const std::size_t beforeBatch = doc->activeGroup()->children().size();
+    allColorsBtn->click();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->activeGroup()->children().size() >= beforeBatch + 4U);
+
+    doc->history()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->activeGroup()->children().size(), beforeBatch);
 }
 
 QTEST_MAIN(TestAppWorkspaces)

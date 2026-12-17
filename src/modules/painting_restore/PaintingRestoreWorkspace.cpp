@@ -31,6 +31,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -465,6 +466,15 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
     connect(m_inspector, &editor::PropertyInspectorPanel::aiSettingsRequested,
             this, &PaintingRestoreWorkspace::onOpenPreferencesDialog);
 
+    connect(m_inspector, &editor::PropertyInspectorPanel::layerExtractRequested,
+            this, [this](const algo::LayerExtractionParams& params) {
+                executeLayerExtraction(params);
+            });
+    connect(m_inspector, &editor::PropertyInspectorPanel::layerExtractAllColorsRequested,
+            this, [this](const algo::LayerExtractionParams& baseParams) {
+                executeBatchColorExtraction(baseParams);
+            });
+
     connect(m_inspector, &editor::PropertyInspectorPanel::autoColorOptionsChanged,
             this, [this](const algo::AutoColorCalibrationOptions& opts) {
                 m_autoColorOptions = opts;
@@ -693,6 +703,12 @@ void PaintingRestoreWorkspace::populateMenuBar(QMenuBar* menuBar)
     aiToolAct->setShortcut(QKeySequence(Qt::Key_K));
     connect(aiToolAct, &QAction::triggered, this, [this]() {
         m_toolManager->setActiveTool(editor::ToolId::AiAutoRestore);
+    });
+
+    QAction* layerExtractAct = editMenu->addAction(QStringLiteral("分层提取"));
+    layerExtractAct->setObjectName(QStringLiteral("layerExtractMenuAction"));
+    connect(layerExtractAct, &QAction::triggered, this, [this]() {
+        m_toolManager->setActiveTool(editor::ToolId::LayerExtract);
     });
 
     QAction* autoColorAct = editMenu->addAction(QStringLiteral("自动校色 (24色卡)"));
@@ -1034,6 +1050,7 @@ QWidget* PaintingRestoreWorkspace::createRightToolPanel()
         {editor::ToolId::CloneStamp, "仿制图章", "cloneStampToolButton"},
         {editor::ToolId::SpotHealing, "污点修复画笔", "spotHealingToolButton"},
         {editor::ToolId::AiAutoRestore, "AI 自动修复", "aiRestoreToolButton"},
+        {editor::ToolId::LayerExtract, "分层提取", "layerExtractToolButton"},
         {editor::ToolId::AutoColor, "自动校色", "autoColorToolButton"},
         {editor::ToolId::ManualColor, "调色", "manualColorToolButton"},
         {editor::ToolId::Eyedropper, "吸管工具", "eyedropperToolButton"},
@@ -2315,6 +2332,269 @@ void PaintingRestoreWorkspace::onBakeColorGradingToActiveLayer()
     m_colorGradingHistogramDirty = true;
     syncColorGradingUi();
     refreshColorGradingHistogramIfActive();
+}
+
+bool PaintingRestoreWorkspace::executeLayerExtraction(
+    const algo::LayerExtractionParams& params,
+    QString* errorOut)
+{
+    if (!m_document) {
+        return false;
+    }
+
+    const bool activeOnly = (params.source == algo::LayerExtractionSource::ActiveLayerOnly);
+    if (activeOnly) {
+        auto active = m_document->activeLayer();
+        if (!active || active->type() != doc::LayerType::Raster || !active->hasVisualContent()) {
+            const QString msg = QStringLiteral("当前活动图层为空或非像素图层，请先选中含图像内容的图层或切换为「合并可见图层」。");
+            m_inspector->setLayerExtractStatus(msg, true);
+            if (errorOut) {
+                *errorOut = msg;
+            }
+            return false;
+        }
+    } else if (!m_document->hasVisibleContent()) {
+        const QString msg = QStringLiteral("当前画布无可见图像内容，无法执行分层提取。");
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+
+    const QSize canvasSize = m_document->canvasSize();
+    auto srcDevice = m_document->projection()->compositeFullToDevice(
+        *m_document,
+        activeOnly,
+        params.applyPostEffects);
+    if (!srcDevice || srcDevice->allocatedTileCount() == 0) {
+        const QString msg = QStringLiteral("提取源区域无有效像素。");
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    m_inspector->setLayerExtractBusy(true);
+    const QString layerTitle = algo::layerExtractionLayerName(params.kind);
+
+    algo::LayerExtractionResult extractRes;
+    std::shared_ptr<doc::RasterLayer> builtLayer;
+    std::atomic<bool> cancelFlag{false};
+
+    const bool ok = runProjectIoOnWorker(
+        this,
+        QStringLiteral("分层提取"),
+        QStringLiteral("正在提取「%1」...").arg(layerTitle),
+        [&](const io::ProjectProgressFn& progressFn) {
+            extractRes = algo::extractLayerFromPaintDevice(
+                *srcDevice,
+                canvasSize,
+                params,
+                progressFn,
+                &cancelFlag);
+            if (!extractRes.ok || extractRes.cancelled || extractRes.empty || !extractRes.extractedDevice) {
+                return extractRes.ok && !extractRes.cancelled;
+            }
+            if (progressFn) {
+                progressFn(96, QStringLiteral("正在构建「%1」图层金字塔...").arg(extractRes.suggestedLayerName));
+            }
+            builtLayer = std::make_shared<doc::RasterLayer>(
+                extractRes.suggestedLayerName,
+                extractRes.extractedDevice,
+                canvasSize);
+            return true;
+        },
+        &cancelFlag);
+
+    m_inspector->setLayerExtractBusy(false);
+
+    if (extractRes.cancelled || cancelFlag.load(std::memory_order_acquire)) {
+        const QString msg = QStringLiteral("已取消「%1」。").arg(layerTitle);
+        m_inspector->setLayerExtractStatus(msg, false);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+    if (!ok) {
+        const QString msg = extractRes.errorMessage.isEmpty()
+            ? QStringLiteral("「%1」执行失败。").arg(layerTitle)
+            : extractRes.errorMessage;
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+    if (extractRes.empty || !builtLayer) {
+        const QString msg = QStringLiteral("未检测到「%1」对应特征像素，可调高灵敏度后重试。").arg(layerTitle);
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    m_document->addExtractedRasterLayers(
+        {std::move(builtLayer)},
+        QStringLiteral("分层提取 - %1").arg(extractRes.suggestedLayerName));
+
+    m_inspector->setLayerExtractStatus(
+        QStringLiteral("已新建图层「%1」（像素占比 %2%，耗时 %3 ms）")
+            .arg(extractRes.suggestedLayerName)
+            .arg(extractRes.coveragePercent, 0, 'f', 1)
+            .arg(timer.elapsed()),
+        false);
+    return true;
+}
+
+bool PaintingRestoreWorkspace::executeBatchColorExtraction(
+    const algo::LayerExtractionParams& baseParams,
+    QString* errorOut)
+{
+    if (!m_document) {
+        return false;
+    }
+
+    const bool activeOnly = (baseParams.source == algo::LayerExtractionSource::ActiveLayerOnly);
+    if (activeOnly) {
+        auto active = m_document->activeLayer();
+        if (!active || active->type() != doc::LayerType::Raster || !active->hasVisualContent()) {
+            const QString msg = QStringLiteral("当前活动图层为空或非像素图层，无法执行全部分色提取。");
+            m_inspector->setLayerExtractStatus(msg, true);
+            if (errorOut) {
+                *errorOut = msg;
+            }
+            return false;
+        }
+    } else if (!m_document->hasVisibleContent()) {
+        const QString msg = QStringLiteral("当前画布无可见图像内容，无法执行全部分色提取。");
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    static constexpr algo::LayerExtractionKind kColorKinds[] = {
+        algo::LayerExtractionKind::Red,
+        algo::LayerExtractionKind::Orange,
+        algo::LayerExtractionKind::Yellow,
+        algo::LayerExtractionKind::Green,
+        algo::LayerExtractionKind::Cyan,
+        algo::LayerExtractionKind::Blue,
+        algo::LayerExtractionKind::Purple,
+        algo::LayerExtractionKind::White,
+    };
+
+    QElapsedTimer timer;
+    timer.start();
+
+    const QSize canvasSize = m_document->canvasSize();
+    auto srcDevice = m_document->projection()->compositeFullToDevice(
+        *m_document,
+        activeOnly,
+        baseParams.applyPostEffects);
+    if (!srcDevice || srcDevice->allocatedTileCount() == 0) {
+        const QString msg = QStringLiteral("提取源区域无有效像素。");
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    m_inspector->setLayerExtractBusy(true);
+    std::vector<std::shared_ptr<doc::RasterLayer>> builtLayers;
+    std::atomic<bool> cancelFlag{false};
+    QString errMsg;
+
+    const bool ok = runProjectIoOnWorker(
+        this,
+        QStringLiteral("一键全部分色提取"),
+        QStringLiteral("正在依次提取 8 个色彩图层..."),
+        [&](const io::ProjectProgressFn& progressFn) {
+            constexpr int kCount = static_cast<int>(std::size(kColorKinds));
+            for (int idx = 0; idx < kCount; ++idx) {
+                if (cancelFlag.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                algo::LayerExtractionParams p = baseParams;
+                p.kind = kColorKinds[idx];
+                const QString name = algo::layerExtractionLayerName(p.kind);
+                auto subProgress = [&](int subPct, const QString&) {
+                    if (progressFn) {
+                        const int totalPct = (idx * 100 + subPct) / kCount;
+                        progressFn(
+                            std::clamp(totalPct, 0, 99),
+                            QStringLiteral("正在提取「%1」 (%2/%3)...").arg(name).arg(idx + 1).arg(kCount));
+                    }
+                };
+                const algo::LayerExtractionResult r = algo::extractLayerFromPaintDevice(
+                    *srcDevice,
+                    canvasSize,
+                    p,
+                    subProgress,
+                    &cancelFlag);
+                if (r.cancelled) {
+                    return false;
+                }
+                if (!r.ok) {
+                    errMsg = r.errorMessage;
+                    return false;
+                }
+                if (!r.empty && r.extractedDevice) {
+                    builtLayers.push_back(std::make_shared<doc::RasterLayer>(
+                        r.suggestedLayerName,
+                        r.extractedDevice,
+                        canvasSize));
+                }
+            }
+            if (progressFn) {
+                progressFn(100, QStringLiteral("全部分色提取完成"));
+            }
+            return true;
+        },
+        &cancelFlag);
+
+    m_inspector->setLayerExtractBusy(false);
+
+    if (cancelFlag.load(std::memory_order_acquire)) {
+        const QString msg = QStringLiteral("已取消一键全部分色提取。");
+        m_inspector->setLayerExtractStatus(msg, false);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+    if (!ok) {
+        const QString msg = errMsg.isEmpty() ? QStringLiteral("一键全部分色提取失败。") : errMsg;
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+    if (builtLayers.empty()) {
+        const QString msg = QStringLiteral("未提取到有效色彩图层，可调高灵敏度后重试。");
+        m_inspector->setLayerExtractStatus(msg, true);
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    const int createdCount = static_cast<int>(builtLayers.size());
+    m_document->addExtractedRasterLayers(std::move(builtLayers), QStringLiteral("分层提取 - 全部色彩层"));
+    m_inspector->setLayerExtractStatus(
+        QStringLiteral("已在当前组内新建 %1 个色彩提取层（耗时 %2 ms）").arg(createdCount).arg(timer.elapsed()),
+        false);
+    return true;
 }
 
 } // namespace yh::mod

@@ -1,3 +1,4 @@
+#include "algo/LayerExtractionOps.h"
 #include "document/Document.h"
 #include "io/ProjectSerializer.h"
 
@@ -31,6 +32,7 @@ private slots:
     void largeCanvasLayerAndGroupOpsAreInstant();
     void projectSaveAndReload();
     void projectV2FullStateCowDedupIncrementalAndLargePerf();
+    void layerExtractionAll18KindsAccuracyAndUndo();
 };
 
 void TestDocumentModel::layerGroupCrudAndUndoRedo()
@@ -1675,6 +1677,170 @@ void TestDocumentModel::projectV2FullStateCowDedupIncrementalAndLargePerf()
     QCOMPARE(bigInc.reusedBlobs, static_cast<std::uint64_t>(4096));
     QVERIFY2(bigInc.elapsedMs < 500,
              qPrintable(QStringLiteral("4K incremental save unexpectedly slow: %1 ms").arg(bigInc.elapsedMs)));
+}
+
+void TestDocumentModel::layerExtractionAll18KindsAccuracyAndUndo()
+{
+    // 构造 256x192 古画综合测试样本：
+    // - 老化橙黄绢底 + 墨线暗部 + 高光白珠 + 红/黄/绿/青/蓝/紫 6 色块
+    // - 纵向亮裂隙 (断裂)、横向折皱带、亮白剥落斑 (缺失)、局部暗黄污斑 (污迹)、孤立虫蛀暗孔 (生物病害)、中心高对比主体
+    constexpr int w = 256;
+    constexpr int h = 192;
+    std::vector<std::uint8_t> px(static_cast<std::size_t>(w) * h * 4U, 255);
+
+    auto setPx = [&](int x, int y, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+        if (x < 0 || x >= w || y < 0 || y >= h) {
+            return;
+        }
+        std::uint8_t* p = px.data() + (static_cast<std::size_t>(y) * w + x) * 4U;
+        p[0] = r;
+        p[1] = g;
+        p[2] = b;
+        p[3] = 255;
+    };
+    auto fillRect = [&](int x0, int y0, int rw, int rh, std::uint8_t r, std::uint8_t g, std::uint8_t b) {
+        for (int y = y0; y < y0 + rh; ++y) {
+            for (int x = x0; x < x0 + rw; ++x) {
+                setPx(x, y, r, g, b);
+            }
+        }
+    };
+
+    // 1) 绢本底色（橙黄）
+    fillRect(0, 0, w, h, 184, 136, 78);
+
+    // 2) 暗部墨框与墨线
+    fillRect(10, 10, 26, 26, 24, 18, 15);
+    // 3) 高光 / 白色铅白块
+    fillRect(42, 10, 26, 26, 246, 244, 240);
+    // 4) 红、黄、绿、青、蓝、紫 颜料块
+    fillRect(74, 10, 24, 26, 205, 48, 42);   // 红 (86, 23)
+    fillRect(104, 10, 24, 26, 224, 210, 56); // 黄 (116, 23)
+    fillRect(134, 10, 24, 26, 56, 156, 78);  // 绿 (146, 23)
+    fillRect(164, 10, 24, 26, 42, 168, 178); // 青 (176, 23)
+    fillRect(194, 10, 24, 26, 44, 88, 198);  // 蓝 (206, 23)
+    fillRect(224, 10, 24, 26, 148, 66, 192); // 紫 (236, 23)
+
+    // 5) 中心造像主体轮廓（高对比青红衣纹）
+    fillRect(96, 62, 64, 72, 168, 46, 52);
+    fillRect(108, 72, 40, 28, 52, 128, 166);
+
+    // 6) 纵向细长断裂裂隙（x = 32..33, y = 55..175）
+    fillRect(32, 55, 2, 120, 242, 236, 220);
+
+    // 7) 横向装裱折皱（y = 152..154 明暗压痕）
+    fillRect(16, 152, 224, 3, 128, 92, 50);
+    fillRect(16, 155, 224, 2, 214, 168, 110);
+
+    // 8) 缺失（露白剥落斑块）
+    fillRect(190, 74, 22, 18, 245, 244, 240);
+
+    // 9) 污迹（中大尺度暗黄水渍）
+    fillRect(178, 116, 36, 28, 118, 86, 36);
+
+    // 10) 生物病害（小孤立虫蛀暗孔）
+    for (int dy = -3; dy <= 3; ++dy) {
+        for (int dx = -3; dx <= 3; ++dx) {
+            if (dx * dx + dy * dy <= 9) {
+                setPx(62 + dx, 118 + dy, 20, 14, 10);
+            }
+        }
+    }
+
+    yh::doc::Document doc;
+    doc.loadFromRasterPixels(QSize(w, h), QStringLiteral("古画母版"), QString(), px.data(), w * 4);
+    auto srcDev = doc.projection()->compositeFullToDevice(doc, false, true);
+    QVERIFY(srcDev && srcDev->allocatedTileCount() > 0);
+
+    auto readAlphaAt = [](const yh::core::PaintDevice& dev, int x, int y) -> std::uint8_t {
+        std::uint8_t rgba[4] = {};
+        dev.readRect(QRect(x, y, 1, 1), rgba, 4);
+        return rgba[3];
+    };
+    auto readRgbaAt = [](const yh::core::PaintDevice& dev, int x, int y) -> std::array<std::uint8_t, 4> {
+        std::array<std::uint8_t, 4> rgba{};
+        dev.readRect(QRect(x, y, 1, 1), rgba.data(), 4);
+        return rgba;
+    };
+
+    // 遍历验证全部 18 种提取类型均可无错执行并产出有效透明图层
+    for (int k = 0; k <= static_cast<int>(yh::algo::LayerExtractionKind::Biological); ++k) {
+        yh::algo::LayerExtractionParams p;
+        p.kind = static_cast<yh::algo::LayerExtractionKind>(k);
+        p.sensitivity = 55;
+        p.softness = 35;
+
+        const yh::algo::LayerExtractionResult res = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), p);
+        QVERIFY2(res.ok && !res.cancelled, qPrintable(res.errorMessage));
+        QVERIFY2(!res.empty && res.extractedDevice && res.extractedDevice->allocatedTileCount() > 0,
+                 qPrintable(QStringLiteral("Extractor returned empty for kind=%1 (%2)")
+                                .arg(k).arg(res.suggestedLayerName)));
+    }
+
+    // 精准核对色彩/影调隔离性（不串色 + 保留原图像素 + 透明背景）
+    {
+        yh::algo::LayerExtractionParams redP;
+        redP.kind = yh::algo::LayerExtractionKind::Red;
+        const auto redRes = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), redP);
+        const auto hitRed = readRgbaAt(*redRes.extractedDevice, 86, 23);
+        QVERIFY(hitRed[3] >= 230); // 红色块完整命中
+        QVERIFY(hitRed[0] > 180 && hitRed[1] < 65); // 保留原始红色像素
+        QCOMPARE(readAlphaAt(*redRes.extractedDevice, 146, 23), static_cast<std::uint8_t>(0)); // 绿色块完全透明
+        QCOMPARE(readAlphaAt(*redRes.extractedDevice, 206, 23), static_cast<std::uint8_t>(0)); // 蓝色块完全透明
+        QCOMPARE(readAlphaAt(*redRes.extractedDevice, 55, 23), static_cast<std::uint8_t>(0));  // 白色块完全透明
+    }
+    {
+        yh::algo::LayerExtractionParams greenP;
+        greenP.kind = yh::algo::LayerExtractionKind::Green;
+        const auto greenRes = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), greenP);
+        QVERIFY(readAlphaAt(*greenRes.extractedDevice, 146, 23) >= 230);
+        QCOMPARE(readAlphaAt(*greenRes.extractedDevice, 86, 23), static_cast<std::uint8_t>(0));
+    }
+    {
+        yh::algo::LayerExtractionParams blueP;
+        blueP.kind = yh::algo::LayerExtractionKind::Blue;
+        const auto blueRes = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), blueP);
+        QVERIFY(readAlphaAt(*blueRes.extractedDevice, 206, 23) >= 230);
+        QCOMPARE(readAlphaAt(*blueRes.extractedDevice, 86, 23), static_cast<std::uint8_t>(0));
+    }
+    {
+        yh::algo::LayerExtractionParams shadowP;
+        shadowP.kind = yh::algo::LayerExtractionKind::Shadows;
+        const auto shRes = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), shadowP);
+        QVERIFY(readAlphaAt(*shRes.extractedDevice, 22, 22) >= 230); // 墨块命中
+        QCOMPARE(readAlphaAt(*shRes.extractedDevice, 55, 22), static_cast<std::uint8_t>(0)); // 亮白块排除
+    }
+    {
+        yh::algo::LayerExtractionParams whiteP;
+        whiteP.kind = yh::algo::LayerExtractionKind::White;
+        const auto whRes = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), whiteP);
+        QVERIFY(readAlphaAt(*whRes.extractedDevice, 55, 22) >= 230); // 铅白块命中
+        QCOMPARE(readAlphaAt(*whRes.extractedDevice, 22, 22), static_cast<std::uint8_t>(0)); // 墨块排除
+        QCOMPARE(readAlphaAt(*whRes.extractedDevice, 86, 22), static_cast<std::uint8_t>(0)); // 红块排除
+    }
+
+    // 验证批量插入当前活动组 + 单步原子撤销/重做
+    yh::algo::LayerExtractionParams p1;
+    p1.kind = yh::algo::LayerExtractionKind::Red;
+    yh::algo::LayerExtractionParams p2;
+    p2.kind = yh::algo::LayerExtractionKind::Green;
+    const auto r1 = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), p1);
+    const auto r2 = yh::algo::extractLayerFromPaintDevice(*srcDev, QSize(w, h), p2);
+
+    std::vector<std::shared_ptr<yh::doc::RasterLayer>> batch;
+    batch.push_back(std::make_shared<yh::doc::RasterLayer>(r1.suggestedLayerName, r1.extractedDevice, QSize(w, h)));
+    batch.push_back(std::make_shared<yh::doc::RasterLayer>(r2.suggestedLayerName, r2.extractedDevice, QSize(w, h)));
+
+    const std::size_t beforeCount = doc.activeGroup()->children().size();
+    const auto addedIds = doc.addExtractedRasterLayers(std::move(batch), QStringLiteral("批量分色提取"));
+    QCOMPARE(addedIds.size(), static_cast<std::size_t>(2));
+    QCOMPARE(doc.activeGroup()->children().size(), beforeCount + 2U);
+
+    doc.history()->undo();
+    QCOMPARE(doc.activeGroup()->children().size(), beforeCount);
+
+    doc.history()->redo();
+    QCOMPARE(doc.activeGroup()->children().size(), beforeCount + 2U);
 }
 
 QTEST_MAIN(TestDocumentModel)

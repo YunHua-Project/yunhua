@@ -317,6 +317,72 @@ private:
     QUuid m_prevLayerId;
 };
 
+class AddBatchLayersCommand final : public ICommand {
+public:
+    AddBatchLayersCommand(
+        Document* doc,
+        const QUuid& groupId,
+        std::size_t insertIndex,
+        std::vector<std::shared_ptr<LayerNode>> layers,
+        QString label)
+        : m_doc(doc)
+        , m_groupId(groupId)
+        , m_insertIndex(insertIndex)
+        , m_layers(std::move(layers))
+        , m_label(std::move(label))
+    {
+    }
+
+    QString text() const override { return m_label; }
+
+    void redo() override
+    {
+        m_prevGroupId = m_doc->m_activeGroupId;
+        m_prevLayerId = m_doc->m_activeLayerId;
+        bool anyVisual = false;
+        if (auto group = m_doc->findGroup(m_groupId)) {
+            std::size_t idx = std::min(m_insertIndex, group->children().size());
+            for (const auto& layer : m_layers) {
+                if (!layer) {
+                    continue;
+                }
+                group->insertChild(idx, layer);
+                ++idx;
+                anyVisual = anyVisual || layer->hasVisualContent();
+                m_doc->m_activeGroupId = m_groupId;
+                m_doc->m_activeLayerId = layer->id();
+            }
+        }
+        m_doc->notifyStructureChanged(anyVisual);
+    }
+
+    void undo() override
+    {
+        bool hadVisual = false;
+        if (auto group = m_doc->findGroup(m_groupId)) {
+            for (auto it = m_layers.rbegin(); it != m_layers.rend(); ++it) {
+                if (*it) {
+                    hadVisual = hadVisual || (*it)->hasVisualContent();
+                    group->removeChild((*it)->id());
+                }
+            }
+        }
+        m_doc->m_activeGroupId = m_prevGroupId;
+        m_doc->m_activeLayerId = m_prevLayerId;
+        m_doc->ensureValidSelection();
+        m_doc->notifyStructureChanged(hadVisual);
+    }
+
+private:
+    Document* m_doc;
+    QUuid m_groupId;
+    std::size_t m_insertIndex;
+    std::vector<std::shared_ptr<LayerNode>> m_layers;
+    QString m_label;
+    QUuid m_prevGroupId;
+    QUuid m_prevLayerId;
+};
+
 class RemoveLayerCommand final : public ICommand {
 public:
     RemoveLayerCommand(
@@ -3287,6 +3353,56 @@ QUuid Document::addRasterLayerFromPixels(
         device->copyFromPixels(imageSize.width(), imageSize.height(), rgba8Premul, strideBytes);
     }
     return addRasterLayerFromDevice(layerName, std::move(device));
+}
+
+std::vector<QUuid> Document::addExtractedRasterLayers(
+    std::vector<std::shared_ptr<RasterLayer>> layers,
+    const QString& historyLabel)
+{
+    std::vector<QUuid> ids;
+    if (layers.empty()) {
+        return ids;
+    }
+
+    auto group = activeGroup();
+    if (!group) {
+        addGroup();
+        group = activeGroup();
+    }
+    if (!group) {
+        return ids;
+    }
+
+    std::size_t insertPos = group->children().size();
+    if (auto curLayer = activeLayer()) {
+        const int idx = group->indexOfChild(curLayer->id());
+        if (idx >= 0) {
+            insertPos = static_cast<std::size_t>(idx + 1);
+        }
+    }
+
+    std::vector<std::shared_ptr<LayerNode>> nodes;
+    nodes.reserve(layers.size());
+    ids.reserve(layers.size());
+    for (auto& layer : layers) {
+        if (!layer) {
+            continue;
+        }
+        ++m_layerCounter;
+        ids.push_back(layer->id());
+        nodes.push_back(std::move(layer));
+    }
+    if (nodes.empty()) {
+        return ids;
+    }
+
+    m_history.push(std::make_unique<AddBatchLayersCommand>(
+        this,
+        group->id(),
+        insertPos,
+        std::move(nodes),
+        historyLabel.isEmpty() ? QStringLiteral("分层提取") : historyLabel));
+    return ids;
 }
 
 QUuid Document::duplicateActiveLayer()
