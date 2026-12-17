@@ -1,0 +1,19 @@
+{
+  "name": "yunhua",
+  "version-string": "0.1.0",
+  "description": "Yunhua - High-performance Qt 6 Ancient Book and Painting Restoration Studio",
+  "dependencies": [
+    "tiff",
+    {
+      "name": "opencv4",
+      "default-features": false,
+      "features": [
+        "calib3d",
+        "contrib",
+        "dnn",
+        "intrinsics",
+        "thread"
+      ]
+    }
+  ]
+}

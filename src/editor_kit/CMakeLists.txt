@@ -1,0 +1,69 @@
+# yunhua_editor_kit: 可复用的类 Photoshop 编辑器 UI 与交互工具层
+add_library(yunhua_editor_kit STATIC
+    ColorService.h
+    ColorService.cpp
+    tools/ToolId.h
+    tools/ITool.h
+    tools/ToolManager.h
+    tools/ToolManager.cpp
+    tools/CropTool.h
+    tools/CropTool.cpp
+    tools/LassoTool.h
+    tools/LassoTool.cpp
+    tools/MoveTool.h
+    tools/MoveTool.cpp
+    tools/CloneStampTool.h
+    tools/CloneStampTool.cpp
+    tools/SpotHealingTool.h
+    tools/SpotHealingTool.cpp
+    tools/AiRestoreTool.h
+    tools/AiRestoreTool.cpp
+    tools/AutoColorTool.h
+    tools/AutoColorTool.cpp
+    tools/BuiltinTools.h
+    tools/BuiltinTools.cpp
+    canvas/ViewportTransform.h
+    canvas/ViewportTransform.cpp
+    canvas/RhiCanvasSurface.h
+    canvas/RhiCanvasSurface.cpp
+    canvas/ViewportHudWidget.h
+    canvas/ViewportHudWidget.cpp
+    canvas/CanvasViewport.h
+    canvas/CanvasViewport.cpp
+    widgets/CanvasSizeDialog.h
+    widgets/CanvasSizeDialog.cpp
+    widgets/ExportImageDialog.h
+    widgets/ExportImageDialog.cpp
+    widgets/ColorCardSwatchGridWidget.h
+    widgets/ColorCardSwatchGridWidget.cpp
+    widgets/ColorRangeDialog.h
+    widgets/ColorRangeDialog.cpp
+    widgets/CurveEditorWidget.h
+    widgets/CurveEditorWidget.cpp
+    widgets/HsvColorWheelWidget.h
+    widgets/HsvColorWheelWidget.cpp
+    widgets/HueRangeSliderWidget.h
+    widgets/HueRangeSliderWidget.cpp
+    widgets/PropertyInspectorPanel.h
+    widgets/PropertyInspectorPanel.cpp
+    widgets/ReferenceColorCardDialog.h
+    widgets/ReferenceColorCardDialog.cpp
+    widgets/GroupLayerStripWidget.h
+    widgets/GroupLayerStripWidget.cpp
+)
+
+target_include_directories(yunhua_editor_kit
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/..
+)
+
+target_link_libraries(yunhua_editor_kit
+    PUBLIC
+        yunhua_doc
+        yunhua_io
+        yunhua_ai
+        Qt6::Widgets
+        yunhua_compile_options
+    PRIVATE
+        Qt6::GuiPrivate
+)

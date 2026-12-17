@@ -1,0 +1,104 @@
+#include "app/AppShellWindow.h"
+#include "core/WorkspaceId.h"
+#include "editor_kit/tools/ToolManager.h"
+#include "modules/painting_restore/PaintingRestoreWorkspace.h"
+
+#include <QApplication>
+#include <QCommandLineOption>
+#include <QCommandLineParser>
+#include <QFileInfo>
+#include <QFont>
+
+int main(int argc, char* argv[])
+{
+    QApplication app(argc, argv);
+    app.setApplicationName(QStringLiteral("yunhua"));
+    app.setApplicationVersion(QStringLiteral("0.1.0"));
+
+    QFont defaultFont(QStringLiteral("Microsoft YaHei UI"));
+    defaultFont.setFamilies({
+        QStringLiteral("Microsoft YaHei UI"),
+        QStringLiteral("Microsoft YaHei"),
+        QStringLiteral("Noto Sans SC"),
+    });
+    app.setFont(defaultFont);
+
+    QCommandLineParser parser;
+    parser.setApplicationDescription(QStringLiteral("云画 - 古籍书画修复工具"));
+    parser.addHelpOption();
+    parser.addVersionOption();
+
+    const QCommandLineOption workspaceOpt(
+        QStringLiteral("workspace"),
+        QStringLiteral("启动时直接进入指定工作区 (home|painting|ancient_book|ancient_book_tutorial|painting_tutorial)"),
+        QStringLiteral("name"),
+        QStringLiteral("home"));
+    const QCommandLineOption imageOpt(
+        QStringLiteral("image"),
+        QStringLiteral("启动时在书画修复工作区直接打开指定图像或工程文件"),
+        QStringLiteral("path"));
+    const QCommandLineOption projectOpt(
+        QStringLiteral("project"),
+        QStringLiteral("启动时在书画修复工作区直接打开指定 .yhproj 工程文件"),
+        QStringLiteral("path"));
+    const QCommandLineOption toolOpt(
+        QStringLiteral("tool"),
+        QStringLiteral("启动时自动激活指定工具 (crop|move|lasso|clone|healing|ai|autocolor|color|eyedropper)"),
+        QStringLiteral("name"));
+    parser.addOption(workspaceOpt);
+    parser.addOption(imageOpt);
+    parser.addOption(projectOpt);
+    parser.addOption(toolOpt);
+    parser.process(app);
+
+    yh::app::AppShellWindow window;
+
+    const QString projectPath = parser.value(projectOpt).trimmed();
+    const QString imagePath = parser.value(imageOpt).trimmed();
+    const QString target = parser.value(workspaceOpt).trimmed().toLower();
+    if (!projectPath.isEmpty()) {
+        window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+        window.paintingWorkspace()->openProjectFile(projectPath);
+    } else if (!imagePath.isEmpty()) {
+        window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+        if (QFileInfo(imagePath).suffix().compare(QStringLiteral("yhproj"), Qt::CaseInsensitive) == 0) {
+            window.paintingWorkspace()->openProjectFile(imagePath);
+        } else {
+            window.paintingWorkspace()->openImageFile(imagePath);
+        }
+    } else if (target == QStringLiteral("painting")) {
+        window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+    } else if (target == QStringLiteral("ancient_book")) {
+        window.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    } else if (target == QStringLiteral("ancient_book_tutorial")) {
+        window.navigateTo(yh::core::WorkspaceId::AncientBookTutorial);
+    } else if (target == QStringLiteral("painting_tutorial")) {
+        window.navigateTo(yh::core::WorkspaceId::PaintingTutorial);
+    }
+
+    const QString toolName = parser.value(toolOpt).trimmed().toLower();
+    if (!toolName.isEmpty() && window.currentWorkspace() == yh::core::WorkspaceId::PaintingRestore) {
+        if (toolName == QStringLiteral("crop")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::Crop);
+        } else if (toolName == QStringLiteral("lasso")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::Lasso);
+        } else if (toolName == QStringLiteral("move")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::Move);
+        } else if (toolName == QStringLiteral("clone")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::CloneStamp);
+        } else if (toolName == QStringLiteral("healing")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::SpotHealing);
+        } else if (toolName == QStringLiteral("ai")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::AiAutoRestore);
+        } else if (toolName == QStringLiteral("autocolor")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::AutoColor);
+        } else if (toolName == QStringLiteral("color") || toolName == QStringLiteral("manualcolor")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::ManualColor);
+        } else if (toolName == QStringLiteral("eyedropper")) {
+            window.paintingWorkspace()->toolManager()->setActiveTool(yh::editor::ToolId::Eyedropper);
+        }
+    }
+
+    window.show();
+    return app.exec();
+}

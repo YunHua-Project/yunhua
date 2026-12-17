@@ -1,0 +1,359 @@
+#pragma once
+
+#include "algo/AutoColorOps.h"
+#include "algo/ColorGradingOps.h"
+#include "editor_kit/tools/ToolId.h"
+
+#include <QRect>
+#include <QWidget>
+
+#include <array>
+#include <optional>
+#include <unordered_map>
+
+class QCheckBox;
+class QComboBox;
+class QLabel;
+class QLineEdit;
+class QListWidget;
+class QProgressBar;
+class QPushButton;
+class QRadioButton;
+class QScrollArea;
+class QSlider;
+class QSpinBox;
+class QStackedWidget;
+
+namespace yh::doc {
+class Document;
+}
+
+namespace yh::editor {
+
+class AiRestoreTool;
+class AutoColorTool;
+class CloneStampTool;
+class ColorCardSwatchGridWidget;
+class CropTool;
+class CurveEditorWidget;
+class HueRangeSliderWidget;
+class LassoTool;
+class MoveTool;
+class SpotHealingTool;
+
+// 左侧动态「属性」检查器面板：
+// - 上半区：随当前激活工具/模式（含裁剪工具）动态切换参数面板
+// - 下半区：绑定 Document 当前选中的图层或组（名称/显示/锁定/不透明度/混合模式/顺序与合并）
+class PropertyInspectorPanel : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit PropertyInspectorPanel(QWidget* parent = nullptr);
+
+    void setDocument(doc::Document* document);
+    void setMoveTool(MoveTool* moveTool);
+    void setCropTool(CropTool* cropTool);
+    void setLassoTool(LassoTool* lassoTool);
+    void setCloneStampTool(CloneStampTool* cloneTool);
+    void setSpotHealingTool(SpotHealingTool* healingTool);
+    void setAiRestoreTool(AiRestoreTool* aiTool);
+    void setAutoColorTool(AutoColorTool* autoColorTool);
+
+    void setAiConfigSummary(const QString& modelName, bool hasApiKey);
+    void setAiBusyState(bool busy, int progressPercent = 0, const QString& statusText = {});
+    void setAiStatusMessage(const QString& message, bool isError = false);
+
+    // 24 色卡自动校色面板状态同步接口
+    void setAutoColorOptions(const algo::AutoColorCalibrationOptions& options);
+    void setAutoColorHasImage(bool hasImage);
+    void setAutoColorPreviewEnabled(bool enabled);
+    void setAutoColorStrength(int percent);
+    void setAutoColorHasActiveLut(bool hasLut);
+    void setAutoColorResult(const std::optional<algo::AutoColorCalibrationResult>& result);
+    void setAutoColorStatus(const QString& text, bool isError = false);
+    void selectAutoColorPatch(int patchIndex);
+
+    // 调色（手动校色）非破坏性调整图层面板状态同步接口
+    void setColorGradingStack(const algo::ColorGradingStack& stack, const QString& preferredSelectId = {});
+    void setColorGradingHasImage(bool hasImage);
+    void setColorGradingHistogram(const std::array<int, 256>& histogram);
+    QString selectedColorGradingLayerId() const { return m_cgSelectedLayerId; }
+
+    void setActiveTool(ToolId id);
+    ToolId activeTool() const noexcept { return m_activeTool; }
+
+signals:
+    void cropCommitRequested();
+    void cropResetRequested();
+    void cropCancelRequested();
+    void lassoSelectionFreeTransformRequested();
+    void lassoDistortRequested();
+    void lassoFreeTransformRequested();
+    void lassoTransformCommitRequested();
+    void lassoTransformResetRequested();
+    void lassoTransformCancelRequested();
+    void colorRangeRequested();
+    void aiRestoreTriggered();
+    void aiRestoreCancelRequested();
+    void aiSettingsRequested();
+    void autoColorOptionsChanged(const yh::algo::AutoColorCalibrationOptions& options);
+    void autoColorReferenceImageRequested();
+    void autoColorPreviewToggled(bool enabled);
+    void autoColorStrengthChanged(int percent);
+    void autoColorPatchSelected(int patchIndex);
+    void autoColorPatchColorChanged(int patchIndex, yh::algo::Rgb8 newRgb, bool commit);
+    void autoColorResetPatchRequested(int patchIndex);
+    void autoColorBakeRequested();
+    void autoColorClearRequested();
+
+    // 调色（手动校色）面板交互信号
+    void colorGradingPreviewToggled(bool enabled);
+    void colorGradingAddLayerRequested(yh::algo::ColorGradingLayerType type);
+    void colorGradingStandardStackRequested();
+    void colorGradingLayerUpdated(const yh::algo::ColorGradingLayer& layer);
+    void colorGradingLayerEnabledChanged(const QString& layerId, bool enabled);
+    void colorGradingLayerMoveRequested(const QString& layerId, int delta);
+    void colorGradingLayerRemoveRequested(const QString& layerId);
+    void colorGradingBakeRequested();
+    void colorGradingClearRequested();
+
+private:
+    QWidget* createEmptyPage();
+    QWidget* createMovePage();
+    QWidget* createLassoPage();
+    QWidget* createCropPage();
+    QWidget* createCloneStampPage();
+    QWidget* createSpotHealingPage();
+    QWidget* createAiRestorePage();
+    QWidget* createAutoColorPage();
+    QWidget* createManualColorPage();
+    QWidget* createEyedropperPage();
+    QWidget* createLayerPropertiesSection();
+
+    void syncMoveFieldsFromToolAndDoc();
+    void syncCropFieldsFromTool();
+    void syncLassoFieldsFromTool();
+    void syncCloneStampFieldsFromTool();
+    void syncSpotHealingFieldsFromTool();
+    void syncAiRestoreFieldsFromTool();
+    void syncAutoColorButtons();
+    void refreshAutoColorPatchEditor();
+    void emitAutoColorPatchSliderEdit(bool commit);
+    algo::ColorGradingLayer* findSelectedColorGradingLayer();
+    const algo::ColorGradingLayer* findSelectedColorGradingLayer() const;
+    void rebuildColorGradingLayerList();
+    void updateSelectedColorGradingListItemText();
+    void syncColorGradingEditorFromSelection();
+    void refreshColorGradingChannelMarkers();
+    void syncColorGradingActionStates();
+    void switchColorGradingEditorPage(int pageIdx);
+    void syncSelectionActionStates();
+    void syncLayerPropertiesFromDocument();
+
+    doc::Document* m_document = nullptr;
+    MoveTool* m_moveTool = nullptr;
+    CropTool* m_cropTool = nullptr;
+    LassoTool* m_lassoTool = nullptr;
+    CloneStampTool* m_cloneStampTool = nullptr;
+    SpotHealingTool* m_spotHealingTool = nullptr;
+    AiRestoreTool* m_aiRestoreTool = nullptr;
+    AutoColorTool* m_autoColorTool = nullptr;
+
+    QLabel* m_headerLabel = nullptr;
+    QScrollArea* m_scrollArea = nullptr;
+    QStackedWidget* m_pages = nullptr;
+    std::unordered_map<ToolId, int> m_pageIndexByTool;
+    ToolId m_activeTool = ToolId::None;
+
+    // 移动工具属性控件
+    QCheckBox* m_moveAutoSelectCheck = nullptr;
+    QComboBox* m_moveAutoSelectTargetCombo = nullptr;
+    QCheckBox* m_moveShowBoundsCheck = nullptr;
+    QCheckBox* m_moveSnapGuidesCheck = nullptr;
+    QSpinBox* m_moveOffsetXSpin = nullptr;
+    QSpinBox* m_moveOffsetYSpin = nullptr;
+    QPushButton* m_moveAlignBtns[6] = {};
+    bool m_syncingMove = false;
+
+    // 套索工具属性控件
+    QComboBox* m_lassoModeCombo = nullptr;
+    QComboBox* m_lassoCombineCombo = nullptr;
+    QSlider* m_lassoFeatherSlider = nullptr;
+    QLabel* m_lassoFeatherValueLabel = nullptr;
+    QCheckBox* m_lassoAntiAliasCheck = nullptr;
+    QPushButton* m_lassoCopyLayerBtn = nullptr;
+    QPushButton* m_lassoCutLayerBtn = nullptr;
+    QPushButton* m_lassoSelFreeTransformBtn = nullptr;
+    QPushButton* m_lassoDistortBtn = nullptr;
+    QPushButton* m_lassoFreeTransformBtn = nullptr;
+    QWidget* m_lassoTransformBar = nullptr;
+    QLabel* m_lassoTransformStatusLabel = nullptr;
+    QPushButton* m_lassoSelectAllBtn = nullptr;
+    QPushButton* m_lassoInvertBtn = nullptr;
+    QPushButton* m_lassoDeselectBtn = nullptr;
+    QPushButton* m_lassoColorRangeBtn = nullptr;
+    QPushButton* m_lassoClearPixelsBtn = nullptr;
+    bool m_syncingLasso = false;
+
+    // 仿制图章属性控件
+    QSlider* m_cloneSizeSlider = nullptr;
+    QLabel* m_cloneSizeValueLabel = nullptr;
+    QSlider* m_cloneHardnessSlider = nullptr;
+    QLabel* m_cloneHardnessValueLabel = nullptr;
+    QSlider* m_cloneOpacitySlider = nullptr;
+    QLabel* m_cloneOpacityValueLabel = nullptr;
+    QSlider* m_cloneFlowSlider = nullptr;
+    QLabel* m_cloneFlowValueLabel = nullptr;
+    QSlider* m_cloneSpacingSlider = nullptr;
+    QLabel* m_cloneSpacingValueLabel = nullptr;
+    QCheckBox* m_cloneAlignedCheck = nullptr;
+    QCheckBox* m_cloneShowOverlayCheck = nullptr;
+    QComboBox* m_cloneSampleScopeCombo = nullptr;
+    QComboBox* m_cloneBlendModeCombo = nullptr;
+    bool m_syncingClone = false;
+
+    // 污点修复画笔属性控件
+    QSlider* m_healingSizeSlider = nullptr;
+    QLabel* m_healingSizeValueLabel = nullptr;
+    QSlider* m_healingHardnessSlider = nullptr;
+    QLabel* m_healingHardnessValueLabel = nullptr;
+    QSlider* m_healingOpacitySlider = nullptr;
+    QLabel* m_healingOpacityValueLabel = nullptr;
+    QSlider* m_healingSpacingSlider = nullptr;
+    QLabel* m_healingSpacingValueLabel = nullptr;
+    QComboBox* m_healingModeCombo = nullptr;
+    QComboBox* m_healingBlendModeCombo = nullptr;
+    QCheckBox* m_healingSampleAllLayersCheck = nullptr;
+    bool m_syncingHealing = false;
+
+    // AI 自动修复属性控件
+    QLabel* m_aiModelStatusLabel = nullptr;
+    QPushButton* m_aiPaintModeBtn = nullptr;
+    QPushButton* m_aiEraseModeBtn = nullptr;
+    QSlider* m_aiBrushSizeSlider = nullptr;
+    QLabel* m_aiBrushSizeValueLabel = nullptr;
+    QPushButton* m_aiLoadSelBtn = nullptr;
+    QPushButton* m_aiClearMaskBtn = nullptr;
+    QLineEdit* m_aiPromptEdit = nullptr;
+    QComboBox* m_aiOutputModeCombo = nullptr;
+    QCheckBox* m_aiSeamlessColorCheck = nullptr;
+    QPushButton* m_aiRunBtn = nullptr;
+    QPushButton* m_aiCancelBtn = nullptr;
+    QProgressBar* m_aiProgressBar = nullptr;
+    QLabel* m_aiStatusLabel = nullptr;
+    bool m_syncingAi = false;
+    bool m_aiBusy = false;
+
+    // 24 色卡自动校色属性控件
+    QComboBox* m_autoStandardCombo = nullptr;
+    QPushButton* m_autoRefImgBtn = nullptr;
+    QLabel* m_autoStatusLabel = nullptr;
+    ColorCardSwatchGridWidget* m_autoSwatchGrid = nullptr;
+    QWidget* m_autoPatchDetailBox = nullptr;
+    QLabel* m_autoPatchTitleLabel = nullptr;
+    QLabel* m_autoPatchDeltaELabel = nullptr;
+    QLabel* m_autoPatchRefSwatch = nullptr;
+    QLabel* m_autoPatchRefHex = nullptr;
+    QLabel* m_autoPatchCorSwatch = nullptr;
+    QLabel* m_autoPatchCorHex = nullptr;
+    QPushButton* m_autoPatchSpaceBtns[3] = {};
+    QWidget* m_autoPatchRowWidgets[4] = {};
+    QLabel* m_autoPatchRowLabels[4] = {};
+    QLabel* m_autoPatchRowValues[4] = {};
+    QSlider* m_autoPatchRowSliders[4] = {};
+    QPushButton* m_autoPatchResetBtn = nullptr;
+    QCheckBox* m_autoPreviewCheck = nullptr;
+    QSlider* m_autoStrengthSlider = nullptr;
+    QLabel* m_autoStrengthValueLabel = nullptr;
+    QPushButton* m_autoBakeBtn = nullptr;
+    QPushButton* m_autoClearBtn = nullptr;
+
+    algo::AutoColorCalibrationOptions m_autoOptions;
+    std::optional<algo::AutoColorCalibrationResult> m_autoResult;
+    int m_autoSelectedPatch = -1;
+    int m_autoPatchColorSpace = 0; // 0 = RGB, 1 = HSB, 2 = CMYK
+    bool m_autoHasImage = false;
+    bool m_autoHasLut = false;
+    bool m_syncingAutoColor = false;
+
+    // 调色（手动校色）非破坏性调整图层栈属性控件
+    QCheckBox* m_cgPreviewCheck = nullptr;
+    QListWidget* m_cgLayerList = nullptr;
+    QPushButton* m_cgMoveUpBtn = nullptr;
+    QPushButton* m_cgMoveDownBtn = nullptr;
+    QPushButton* m_cgDeleteLayerBtn = nullptr;
+    QSlider* m_cgOpacitySlider = nullptr;
+    QSpinBox* m_cgOpacitySpin = nullptr;
+    QStackedWidget* m_cgEditorStack = nullptr;
+
+    // 1) 亮度/对比度
+    QSlider* m_cgBcBrightnessSlider = nullptr;
+    QSpinBox* m_cgBcBrightnessSpin = nullptr;
+    QSlider* m_cgBcContrastSlider = nullptr;
+    QSpinBox* m_cgBcContrastSpin = nullptr;
+    QCheckBox* m_cgBcLegacyCheck = nullptr;
+
+    // 2) 曲线
+    QComboBox* m_cgCurveChannelCombo = nullptr;
+    CurveEditorWidget* m_cgCurveEditor = nullptr;
+    QSpinBox* m_cgCurveInSpin = nullptr;
+    QSpinBox* m_cgCurveOutSpin = nullptr;
+    QPushButton* m_cgCurveDeletePtBtn = nullptr;
+
+    // 3) 色相/饱和度
+    QComboBox* m_cgHsChannelCombo = nullptr;
+    HueRangeSliderWidget* m_cgHueRangeSlider = nullptr;
+    QSlider* m_cgHsHueSlider = nullptr;
+    QSpinBox* m_cgHsHueSpin = nullptr;
+    QSlider* m_cgHsSatSlider = nullptr;
+    QSpinBox* m_cgHsSatSpin = nullptr;
+    QSlider* m_cgHsLightSlider = nullptr;
+    QSpinBox* m_cgHsLightSpin = nullptr;
+
+    // 4) 可选颜色
+    QComboBox* m_cgScChannelCombo = nullptr;
+    QSlider* m_cgScCyanSlider = nullptr;
+    QSpinBox* m_cgScCyanSpin = nullptr;
+    QSlider* m_cgScMagentaSlider = nullptr;
+    QSpinBox* m_cgScMagentaSpin = nullptr;
+    QSlider* m_cgScYellowSlider = nullptr;
+    QSpinBox* m_cgScYellowSpin = nullptr;
+    QSlider* m_cgScBlackSlider = nullptr;
+    QSpinBox* m_cgScBlackSpin = nullptr;
+    QRadioButton* m_cgScRelativeRadio = nullptr;
+    QRadioButton* m_cgScAbsoluteRadio = nullptr;
+
+    QPushButton* m_cgBakeBtn = nullptr;
+    QPushButton* m_cgClearBtn = nullptr;
+
+    algo::ColorGradingStack m_cgStack;
+    QString m_cgSelectedLayerId;
+    bool m_cgHasImage = false;
+    bool m_syncingColorGrading = false;
+
+    // 裁剪工具属性控件
+    QComboBox* m_cropAspectCombo = nullptr;
+    QSpinBox* m_cropXSpin = nullptr;
+    QSpinBox* m_cropYSpin = nullptr;
+    QSpinBox* m_cropWSpin = nullptr;
+    QSpinBox* m_cropHSpin = nullptr;
+    QCheckBox* m_cropDeletePixelsCheck = nullptr;
+    QCheckBox* m_cropThirdsCheck = nullptr;
+    bool m_syncingCrop = false;
+
+    // 图层/组属性区控件
+    QWidget* m_layerSection = nullptr;
+    QLabel* m_layerSectionTitle = nullptr;
+    QLineEdit* m_nodeNameEdit = nullptr;
+    QCheckBox* m_nodeVisibleCheck = nullptr;
+    QCheckBox* m_nodeLockedCheck = nullptr;
+    QComboBox* m_nodeBlendCombo = nullptr;
+    QSlider* m_nodeOpacitySlider = nullptr;
+    QLabel* m_nodeOpacityValueLabel = nullptr;
+    QPushButton* m_moveUpBtn = nullptr;
+    QPushButton* m_moveDownBtn = nullptr;
+    QPushButton* m_mergeBtn = nullptr;
+    bool m_syncingNode = false;
+};
+
+} // namespace yh::editor

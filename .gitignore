@@ -1,0 +1,30 @@
+# 构建与输出目录
+build/
+out/
+CMakeUserPresets.json
+compile_commands.json
+
+# IDE 与编辑器配置
+.vs/
+.vscode/
+.idea/
+.cache/
+*.user
+*.user.*
+CMakeLists.txt.user*
+*.autosave
+
+# 编译中间产物与二进制文件
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.suo
+*.sln
+*.vcxproj*
+*.filters
+*.log
