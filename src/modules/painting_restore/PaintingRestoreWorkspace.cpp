@@ -95,7 +95,8 @@ QSize computeSeedreamApiImageSize(const QSize& roiSize)
     constexpr double kTargetMaxArea = 8294400.0;           // 2880 * 2880
 
     if (rawArea >= kSeedreamMinPixels && rawArea <= kSeedreamMaxPixels
-        && rawRatio >= (1.0 / 16.0) && rawRatio <= 16.0) {
+        && rawRatio >= (1.0 / 16.0) && rawRatio <= 16.0
+        && (rawW % 16) == 0 && (rawH % 16) == 0) {
         return QSize(rawW, rawH);
     }
 
@@ -161,41 +162,108 @@ QImage resizeImageHighQuality(const QImage& src, const QSize& dstSize)
     return dst;
 }
 
-// 生成与干净 ROI 同尺寸的双图定位标记图（图2）：
-// 内部叠加 38% 半透明亮洋红（不完全遮挡底图裂纹/破损纹理），外缘勾勒 2..4px 实色洋红轮廓，
-// 让 VL 与 Seedream 5.5 精准定位任意大小涂抹区，同时由图1提供无污染原始底色参考。
-QImage buildVisualMarkedOverlayImage(
+// 生成仅供 VL 定位参考的高对比标记图（纯值语义无外部共享状态，可在后台工作线程安全执行）：
+// - 框选模式：轻柔青蓝半透明铺底 (22%) + 清晰高亮矩形外框，保留 100% 原始破损纹理可见度；
+// - 涂抹模式：O(W*H) 可分离两遍膨胀快速绘制 2..4px 外围亮青蓝轮廓 + 34% 半透明高亮。
+QImage buildVlTargetHighlightImage(
     const QImage& cleanApiImg,
-    const core::PaintDevice& maskDevice,
-    const QRect& roiRect)
+    const std::vector<std::uint8_t>& maskAlpha8,
+    const QRect& roiRect,
+    const QRect& targetBoundsCanvas,
+    bool isBoxMode)
 {
     if (cleanApiImg.isNull() || roiRect.isEmpty()) {
         return {};
     }
-    const int roiW = roiRect.width();
-    const int roiH = roiRect.height();
-    QImage maskNative(roiW, roiH, QImage::Format_Grayscale8);
-    maskNative.fill(0);
-    maskDevice.readRect(roiRect, maskNative.bits(), maskNative.bytesPerLine());
-
-    const QImage maskApi = (maskNative.size() == cleanApiImg.size())
-        ? maskNative
-        : maskNative.scaled(cleanApiImg.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
 
     QImage marked = cleanApiImg.convertToFormat(QImage::Format_RGB888);
     const int w = marked.width();
     const int h = marked.height();
     const int strokePx = std::clamp(std::min(w, h) / 360, 2, 4);
 
-    // 预构建二值掩码以便快速检测外围 2..4px 细轮廓线
-    std::vector<std::uint8_t> inside(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+    if (isBoxMode) {
+        const QRect local = targetBoundsCanvas.intersected(roiRect).translated(-roiRect.topLeft());
+        if (local.isEmpty()) {
+            return marked;
+        }
+        const double sx = static_cast<double>(w) / static_cast<double>(std::max(1, roiRect.width()));
+        const double sy = static_cast<double>(h) / static_cast<double>(std::max(1, roiRect.height()));
+        const QRectF boxF(
+            local.left() * sx,
+            local.top() * sy,
+            local.width() * sx,
+            local.height() * sy);
+
+        QPainter p(&marked);
+        p.setRenderHint(QPainter::Antialiasing, false);
+        p.fillRect(boxF, QColor(0, 224, 255, 52));
+        p.setPen(QPen(QColor(0, 0, 0, 210), strokePx + 2));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(boxF);
+        p.setPen(QPen(QColor(0, 232, 255), strokePx));
+        p.drawRect(boxF);
+        return marked;
+    }
+
+    const int roiW = roiRect.width();
+    const int roiH = roiRect.height();
+    if (maskAlpha8.size() < static_cast<std::size_t>(roiW) * static_cast<std::size_t>(roiH)) {
+        return marked;
+    }
+
+    QImage maskNative(roiW, roiH, QImage::Format_Grayscale8);
+    for (int y = 0; y < roiH; ++y) {
+        std::memcpy(
+            maskNative.scanLine(y),
+            maskAlpha8.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(roiW),
+            static_cast<std::size_t>(roiW));
+    }
+
+    const QImage maskApi = (maskNative.size() == cleanApiImg.size())
+        ? maskNative
+        : maskNative.scaled(cleanApiImg.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
+    const std::size_t total = static_cast<std::size_t>(w) * static_cast<std::size_t>(h);
+    std::vector<std::uint8_t> inside(total, 0);
     for (int y = 0; y < h; ++y) {
         const std::uint8_t* mRow = maskApi.constScanLine(y);
         std::uint8_t* iRow = inside.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
         for (int x = 0; x < w; ++x) {
-            if (mRow[x] >= 16) {
+            if (mRow[x] > 0) {
                 iRow[x] = 1;
             }
+        }
+    }
+
+    // O(W*H) 可分离两遍滑动膨胀，毫秒级构建外围 strokePx 像素轮廓
+    std::vector<std::uint8_t> dilH(total, 0);
+    std::vector<std::uint8_t> dilV(total, 0);
+    for (int y = 0; y < h; ++y) {
+        const std::uint8_t* iRow = inside.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        std::uint8_t* hRow = dilH.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        int acc = 0;
+        for (int x = 0; x <= std::min(w - 1, strokePx); ++x) {
+            acc += iRow[x];
+        }
+        for (int x = 0; x < w; ++x) {
+            hRow[x] = (acc > 0) ? 1 : 0;
+            const int addX = x + strokePx + 1;
+            if (addX < w) acc += iRow[addX];
+            const int remX = x - strokePx;
+            if (remX >= 0) acc -= iRow[remX];
+        }
+    }
+    for (int x = 0; x < w; ++x) {
+        int acc = 0;
+        for (int y = 0; y <= std::min(h - 1, strokePx); ++y) {
+            acc += dilH[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
+        }
+        for (int y = 0; y < h; ++y) {
+            dilV[static_cast<std::size_t>(y) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)] = (acc > 0) ? 1 : 0;
+            const int addY = y + strokePx + 1;
+            if (addY < h) acc += dilH[static_cast<std::size_t>(addY) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
+            const int remY = y - strokePx;
+            if (remY >= 0) acc -= dilH[static_cast<std::size_t>(remY) * static_cast<std::size_t>(w) + static_cast<std::size_t>(x)];
         }
     }
 
@@ -204,36 +272,172 @@ QImage buildVisualMarkedOverlayImage(
         const std::uint8_t* mRow = maskApi.constScanLine(y);
         const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
         for (int x = 0; x < w; ++x) {
-            if (inside[rowOff + static_cast<std::size_t>(x)] != 0) {
-                const float alpha = 0.38f * (static_cast<float>(mRow[x]) / 255.0f);
+            const std::size_t idx = rowOff + static_cast<std::size_t>(x);
+            if (inside[idx] != 0) {
+                const float alpha = 0.34f * std::max(0.25f, static_cast<float>(mRow[x]) / 255.0f);
                 const float invA = 1.0f - alpha;
-                rgbRow[x * 3 + 0] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 0] * invA + 255.0f * alpha));
-                rgbRow[x * 3 + 1] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 1] * invA + 32.0f * alpha));
-                rgbRow[x * 3 + 2] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 2] * invA + 96.0f * alpha));
-                continue;
-            }
-            bool onOuterContour = false;
-            const int y0 = std::max(0, y - strokePx);
-            const int y1 = std::min(h - 1, y + strokePx);
-            const int x0 = std::max(0, x - strokePx);
-            const int x1 = std::min(w - 1, x + strokePx);
-            for (int ny = y0; ny <= y1 && !onOuterContour; ++ny) {
-                const std::uint8_t* nRow = inside.data() + static_cast<std::size_t>(ny) * static_cast<std::size_t>(w);
-                for (int nx = x0; nx <= x1; ++nx) {
-                    if (nRow[nx] != 0) {
-                        onOuterContour = true;
-                        break;
-                    }
-                }
-            }
-            if (onOuterContour) {
-                rgbRow[x * 3 + 0] = 255;
-                rgbRow[x * 3 + 1] = 24;
-                rgbRow[x * 3 + 2] = 90;
+                rgbRow[x * 3 + 0] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 0] * invA + 0.0f * alpha));
+                rgbRow[x * 3 + 1] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 1] * invA + 226.0f * alpha));
+                rgbRow[x * 3 + 2] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 2] * invA + 255.0f * alpha));
+            } else if (dilV[idx] != 0) {
+                rgbRow[x * 3 + 0] = 0;
+                rgbRow[x * 3 + 1] = 232;
+                rgbRow[x * 3 + 2] = 255;
             }
         }
     }
     return marked;
+}
+
+struct MediumContextMipSnapshot {
+    QRect ctxRectCanvas;
+    QSize mipImageSize;
+    std::vector<std::uint8_t> pixelsRgba8Premul;
+};
+
+// 主线程极速快照：从高层 Mipmap 提取 1GB TIF 友好的中景上下文原始缓冲（不触碰 Level 0）
+MediumContextMipSnapshot captureMediumContextMipSnapshot(
+    const doc::Document& doc,
+    const QRect& roiCanvasRect)
+{
+    MediumContextMipSnapshot out;
+    const QSize canvasSize = doc.canvasSize();
+    const QRect ctxRect = editor::AiRestoreTool::computeMediumContextRoi(roiCanvasRect, canvasSize);
+    if (ctxRect.isEmpty()) {
+        return out;
+    }
+
+    constexpr double kMaxCtxSide = 768.0;
+    const double targetScale = std::min(1.0, kMaxCtxSide / static_cast<double>(std::max(ctxRect.width(), ctxRect.height())));
+
+    std::size_t mipLevel = doc::DocumentProjection::chooseMipLevel(canvasSize, targetScale);
+    for (const auto& group : doc.groups()) {
+        if (!group || !group->isVisible()) {
+            continue;
+        }
+        for (const auto& child : group->children()) {
+            if (child && child->isVisible() && child->type() == doc::LayerType::Raster && child->hasVisualContent()) {
+                const auto* raster = static_cast<const doc::RasterLayer*>(child.get());
+                const std::size_t maxLvl = raster->pyramid()->levelCount() > 0
+                    ? raster->pyramid()->levelCount() - 1
+                    : 0;
+                mipLevel = std::min(mipLevel, maxLvl);
+            }
+        }
+    }
+
+    const QSize lvlSize = doc::DocumentProjection::levelSizeForCanvas(canvasSize, mipLevel);
+    const double scale = 1.0 / static_cast<double>(1ULL << std::min<std::size_t>(mipLevel, 16));
+    const int lx0 = std::clamp(static_cast<int>(std::floor(ctxRect.left() * scale)), 0, std::max(0, lvlSize.width() - 1));
+    const int ly0 = std::clamp(static_cast<int>(std::floor(ctxRect.top() * scale)), 0, std::max(0, lvlSize.height() - 1));
+    const int lx1 = std::clamp(static_cast<int>(std::ceil((ctxRect.right() + 1) * scale)) - 1, lx0, std::max(0, lvlSize.width() - 1));
+    const int ly1 = std::clamp(static_cast<int>(std::ceil((ctxRect.bottom() + 1) * scale)) - 1, ly0, std::max(0, lvlSize.height() - 1));
+
+    doc::CompositeBuffer ctxComp = doc.projection()->compositeLevelRegion(
+        doc,
+        mipLevel,
+        QRect(QPoint(lx0, ly0), QPoint(lx1, ly1)),
+        /*applyPostEffects=*/false,
+        /*exactColorGrading=*/false);
+    if (ctxComp.isEmpty()) {
+        return out;
+    }
+
+    out.ctxRectCanvas = ctxRect;
+    out.mipImageSize = QSize(ctxComp.width(), ctxComp.height());
+    out.pixelsRgba8Premul = std::move(ctxComp.pixels);
+    return out;
+}
+
+// 后台工作线程执行：将中景 Mipmap 快照缩放到 <= 768px 并叠加 ROI 蓝框
+QImage renderMediumContextThumbnailFromSnapshot(
+    const MediumContextMipSnapshot& snap,
+    const QRect& roiCanvasRect,
+    QRect* outNormRoiBox1000)
+{
+    if (snap.ctxRectCanvas.isEmpty() || snap.mipImageSize.isEmpty() || snap.pixelsRgba8Premul.empty()) {
+        return {};
+    }
+
+    constexpr double kMaxCtxSide = 768.0;
+    QImage ctxImg(snap.mipImageSize, QImage::Format_RGB888);
+    ctxImg.fill(QColor(245, 240, 228));
+    {
+        const QImage premul(
+            snap.pixelsRgba8Premul.data(),
+            snap.mipImageSize.width(),
+            snap.mipImageSize.height(),
+            snap.mipImageSize.width() * 4,
+            QImage::Format_RGBA8888_Premultiplied);
+        QPainter p(&ctxImg);
+        p.drawImage(0, 0, premul);
+    }
+
+    const int maxSide = std::max(ctxImg.width(), ctxImg.height());
+    if (maxSide > static_cast<int>(kMaxCtxSide)) {
+        const double s = kMaxCtxSide / static_cast<double>(maxSide);
+        const QSize thumbSize(
+            std::max(64, static_cast<int>(std::lround(ctxImg.width() * s))),
+            std::max(64, static_cast<int>(std::lround(ctxImg.height() * s))));
+        ctxImg = resizeImageHighQuality(ctxImg, thumbSize).convertToFormat(QImage::Format_RGB888);
+    }
+
+    const QRect ctxRect = snap.ctxRectCanvas;
+    const QRect localRoi = roiCanvasRect.intersected(ctxRect).translated(-ctxRect.topLeft());
+    const double sx = static_cast<double>(ctxImg.width()) / static_cast<double>(std::max(1, ctxRect.width()));
+    const double sy = static_cast<double>(ctxImg.height()) / static_cast<double>(std::max(1, ctxRect.height()));
+    const QRectF roiBoxF(
+        localRoi.left() * sx,
+        localRoi.top() * sy,
+        std::max(6.0, localRoi.width() * sx),
+        std::max(6.0, localRoi.height() * sy));
+
+    {
+        QPainter p(&ctxImg);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setPen(QPen(QColor(0, 0, 0, 200), 4.0));
+        p.setBrush(Qt::NoBrush);
+        p.drawRect(roiBoxF);
+        p.setPen(QPen(QColor(0x38, 0xD4, 0xFF), 2.0));
+        p.drawRect(roiBoxF);
+    }
+
+    if (outNormRoiBox1000) {
+        const int cw = std::max(1, ctxRect.width());
+        const int ch = std::max(1, ctxRect.height());
+        const int x1 = std::clamp(static_cast<int>(std::lround(static_cast<double>(localRoi.left()) * 1000.0 / cw)), 0, 1000);
+        const int y1 = std::clamp(static_cast<int>(std::lround(static_cast<double>(localRoi.top()) * 1000.0 / ch)), 0, 1000);
+        const int x2 = std::clamp(static_cast<int>(std::lround(static_cast<double>(localRoi.right() + 1) * 1000.0 / cw)), x1 + 1, 1000);
+        const int y2 = std::clamp(static_cast<int>(std::lround(static_cast<double>(localRoi.bottom() + 1) * 1000.0 / ch)), y1 + 1, 1000);
+        *outNormRoiBox1000 = QRect(QPoint(x1, y1), QPoint(x2, y2));
+    }
+
+    return ctxImg;
+}
+
+// 返回图宽高比安全适配：若服务端取整返回略微不同宽高比，先居中保比例裁切再高质量重采样，避免拉伸错位
+QImage alignReturnedAspectAndResize(const QImage& restoredImg, const QSize& dstSize)
+{
+    if (restoredImg.isNull() || !dstSize.isValid() || dstSize.isEmpty()) {
+        return {};
+    }
+    QImage cropped = restoredImg;
+    const double srcAspect = static_cast<double>(restoredImg.width()) / static_cast<double>(std::max(1, restoredImg.height()));
+    const double dstAspect = static_cast<double>(dstSize.width()) / static_cast<double>(std::max(1, dstSize.height()));
+    const double relDiff = std::abs(srcAspect - dstAspect) / std::max(1e-6, dstAspect);
+    if (relDiff > 0.015) {
+        int cropW = restoredImg.width();
+        int cropH = restoredImg.height();
+        if (srcAspect > dstAspect) {
+            cropW = std::clamp(static_cast<int>(std::lround(static_cast<double>(cropH) * dstAspect)), 1, restoredImg.width());
+        } else {
+            cropH = std::clamp(static_cast<int>(std::lround(static_cast<double>(cropW) / dstAspect)), 1, restoredImg.height());
+        }
+        const int x0 = (restoredImg.width() - cropW) / 2;
+        const int y0 = (restoredImg.height() - cropH) / 2;
+        cropped = restoredImg.copy(x0, y0, cropW, cropH);
+    }
+    return resizeImageHighQuality(cropped, dstSize);
 }
 
 // 优先编码无损 PNG；仅当 3K 复杂噪点扫描图超过方舟上传体积阈值时回退为 Q96 高品质 JPEG
@@ -283,25 +487,18 @@ QRect computeNormalizedMaskBox1000(const QRect& maskBoundsCanvas, const QRect& r
     return QRect(QPoint(x1, y1), QPoint(x2, y2));
 }
 
-QString prepareDualImageEditPrompt(const QString& rawPrompt, bool fromVl)
+QString prepareSingleImageEditPrompt(const QString& rawPrompt, bool fromVl)
 {
     const QString trimmed = rawPrompt.trimmed();
     if (trimmed.isEmpty()) {
         return {};
     }
-    const bool alreadyAnchored = trimmed.contains(QStringLiteral("图1")) && trimmed.contains(QStringLiteral("图2"));
-    if (alreadyAnchored) {
+    if (fromVl) {
         return trimmed;
     }
-    if (fromVl) {
-        return QStringLiteral(
-                   "以图1为原图基准，仅对图2红色涂抹标记对应的局部破损区域进行精准修复，"
-                   "图1其余所有未标记区域必须严格保持像素级完全一致。%1")
-            .arg(trimmed);
-    }
     return QStringLiteral(
-               "以图1为原图基准，仅对图2红色涂抹标记对应的局部区域执行精准修复：%1。"
-               "图1其余所有未标记区域必须严格保持像素级完全一致，修复区自然延续原画纸绢纹理、颗粒质感与墨线笔触。")
+               "对画面中需要修复的破损部位执行精准局部修复：%1。"
+               "修复处自然延续原画周边宣纸纤维或绢本经纬织纹、矿物颜料颗粒与墨线笔触，画面其余完好区域与色调严格保持原样不变。")
         .arg(trimmed);
 }
 
@@ -622,6 +819,19 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
         connect(aiTool, &editor::AiRestoreTool::overlayUpdated, m_canvasViewport, &editor::CanvasViewport::requestOverlayRedraw);
         connect(aiTool, &editor::AiRestoreTool::executeRequested, this, &PaintingRestoreWorkspace::onExecuteAiRestore);
         connect(aiTool, &editor::AiRestoreTool::cancelRequested, this, &PaintingRestoreWorkspace::onCancelAiRestore);
+        connect(aiTool, &editor::AiRestoreTool::compareOriginalChanged,
+                this, &PaintingRestoreWorkspace::onAiCompareOriginalChanged);
+        connect(aiTool, &editor::AiRestoreTool::maskChanged, this, [this, aiTool]() {
+            // 若用户框选/涂抹了全新的位置，自动清理上一处由 VL 自动回显的旧提示词，避免串用到新区域
+            if (!m_lastAutoGeneratedPrompt.isEmpty()
+                && aiTool->hasMask()
+                && aiTool->maskBounds() != m_lastAutoPromptBounds
+                && aiTool->customPrompt().trimmed() == m_lastAutoGeneratedPrompt) {
+                m_lastAutoGeneratedPrompt.clear();
+                m_lastAutoPromptBounds = QRect();
+                aiTool->setCustomPrompt(QString());
+            }
+        });
     }
 
     if (auto* autoColorTool = dynamic_cast<editor::AutoColorTool*>(m_toolManager->tool(editor::ToolId::AutoColor))) {
@@ -646,6 +856,7 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
             this, &PaintingRestoreWorkspace::modifiedStateChanged);
     connect(m_document, &doc::Document::structureChanged, this, [this]() {
         m_colorGradingHistogramDirty = true;
+        syncAiResultLayerAvailability();
         syncAutoColorUi();
         syncColorGradingUi();
         refreshColorGradingHistogramIfActive();
@@ -682,10 +893,14 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
     connect(this, &PaintingRestoreWorkspace::returnHomeRequested,
             this, &PaintingRestoreWorkspace::onCancelAiRestore);
 
+    connect(m_inspector, &editor::PropertyInspectorPanel::aiAnalyzePromptRequested,
+            this, &PaintingRestoreWorkspace::onAnalyzeAiRestorePrompt);
     connect(m_inspector, &editor::PropertyInspectorPanel::aiRestoreTriggered,
             this, &PaintingRestoreWorkspace::onExecuteAiRestore);
     connect(m_inspector, &editor::PropertyInspectorPanel::aiRestoreCancelRequested,
             this, &PaintingRestoreWorkspace::onCancelAiRestore);
+    connect(m_inspector, &editor::PropertyInspectorPanel::aiCompareOriginalChanged,
+            this, &PaintingRestoreWorkspace::onAiCompareOriginalChanged);
     connect(m_inspector, &editor::PropertyInspectorPanel::aiSettingsRequested,
             this, &PaintingRestoreWorkspace::onOpenPreferencesDialog);
 
@@ -1441,9 +1656,15 @@ bool PaintingRestoreWorkspace::openImageFile(const QString& filePath, QString* e
         healingTool->resetStrokeState();
     }
     onCancelAiRestore();
+    onAiCompareOriginalChanged(false);
     resetAutoColorState(true);
+    m_lastAutoGeneratedPrompt.clear();
+    m_lastAutoPromptBounds = QRect();
+    m_lastAiResultLayerId = QUuid();
     if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
+        aiTool->setResultLayerId(QUuid());
         aiTool->clearMask();
+        aiTool->clearLastMask();
     }
     if (auto* lassoTool = dynamic_cast<editor::LassoTool*>(m_toolManager->tool(editor::ToolId::Lasso));
         lassoTool && lassoTool->isTransforming()) {
@@ -1524,9 +1745,15 @@ bool PaintingRestoreWorkspace::openProjectFile(const QString& filePath, QString*
         healingTool->resetStrokeState();
     }
     onCancelAiRestore();
+    onAiCompareOriginalChanged(false);
     resetAutoColorState(true);
+    m_lastAutoGeneratedPrompt.clear();
+    m_lastAutoPromptBounds = QRect();
+    m_lastAiResultLayerId = QUuid();
     if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
+        aiTool->setResultLayerId(QUuid());
         aiTool->clearMask();
+        aiTool->clearLastMask();
     }
     if (auto* lassoTool = dynamic_cast<editor::LassoTool*>(m_toolManager->tool(editor::ToolId::Lasso));
         lassoTool && lassoTool->isTransforming()) {
@@ -1810,8 +2037,14 @@ void PaintingRestoreWorkspace::onOpenCanvasSizeDialog()
         healingTool->resetStrokeState();
     }
     onCancelAiRestore();
+    onAiCompareOriginalChanged(false);
+    m_lastAutoGeneratedPrompt.clear();
+    m_lastAutoPromptBounds = QRect();
+    m_lastAiResultLayerId = QUuid();
     if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
+        aiTool->setResultLayerId(QUuid());
         aiTool->clearMask();
+        aiTool->clearLastMask();
     }
     if (auto* lassoTool = dynamic_cast<editor::LassoTool*>(m_toolManager->tool(editor::ToolId::Lasso));
         lassoTool && lassoTool->isTransforming()) {
@@ -1930,9 +2163,6 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
     promptModelCombo->setObjectName(QStringLiteral("aiSettingsPromptModelCombo"));
     promptModelCombo->setEditable(true);
     promptModelCombo->addItem(QStringLiteral("doubao-seed-2-1-pro-260915"));
-    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-0-pro-260215"));
-    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-0-lite-260428"));
-    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-0-mini-260428"));
     promptModelCombo->setCurrentText(current.aiPromptModelName);
 
     auto* promptEndpointEdit = new QLineEdit(current.aiPromptApiEndpoint, aiGroup);
@@ -1943,8 +2173,6 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
     modelCombo->setObjectName(QStringLiteral("aiSettingsModelCombo"));
     modelCombo->setEditable(true);
     modelCombo->addItem(QStringLiteral("doubao-seedream-5-5-261028"));
-    modelCombo->addItem(QStringLiteral("doubao-seedream-5-5"));
-    modelCombo->addItem(QStringLiteral("dola-seedream-5-5-261028"));
     modelCombo->setCurrentText(current.aiModelName);
 
     auto* endpointEdit = new QLineEdit(current.aiApiEndpoint, aiGroup);
@@ -2134,7 +2362,67 @@ bool PaintingRestoreWorkspace::isAiRestorePipelineBusy() const
 {
     const bool vlBusy = m_aiPromptProvider && m_aiPromptProvider->isBusy();
     const bool editBusy = m_aiProvider && m_aiProvider->isBusy();
-    return vlBusy || editBusy;
+    return m_pendingAiJob.active || m_aiWorkerBusy || vlBusy || editBusy;
+}
+
+int PaintingRestoreWorkspace::mapClusterProgressPercent(int clusterSubPercent) const
+{
+    const int sub = std::clamp(clusterSubPercent, 0, 100);
+    const std::size_t total = std::max<std::size_t>(1U, m_pendingAiJob.clusters.size());
+    if (total <= 1U) {
+        return sub;
+    }
+    const std::size_t idx = std::min(m_pendingAiJob.currentClusterIdx, total - 1U);
+    return std::clamp(static_cast<int>((idx * 100U + static_cast<std::size_t>(sub)) / total), 1, 99);
+}
+
+QString PaintingRestoreWorkspace::formatClusterStatusPrefix(const QString& text) const
+{
+    const std::size_t total = m_pendingAiJob.clusters.size();
+    if (total <= 1U) {
+        return text;
+    }
+    const std::size_t cur = std::min(m_pendingAiJob.currentClusterIdx + 1U, total);
+    return QStringLiteral("[分块 %1/%2] %3").arg(cur).arg(total).arg(text);
+}
+
+void PaintingRestoreWorkspace::onAiCompareOriginalChanged(bool active)
+{
+    if (!m_document) {
+        return;
+    }
+    if (active) {
+        if (m_lastAiResultLayerId.isNull() || m_aiCompareHidLayer) {
+            return;
+        }
+        auto node = m_document->findNode(m_lastAiResultLayerId);
+        if (node && node->isVisible()) {
+            m_aiCompareHidLayer = true;
+            m_document->previewNodeVisible(m_lastAiResultLayerId, false);
+        }
+        return;
+    }
+
+    if (m_aiCompareHidLayer) {
+        m_aiCompareHidLayer = false;
+        if (!m_lastAiResultLayerId.isNull()) {
+            m_document->previewNodeVisible(m_lastAiResultLayerId, true);
+        }
+    }
+}
+
+void PaintingRestoreWorkspace::syncAiResultLayerAvailability()
+{
+    if (m_lastAiResultLayerId.isNull() || !m_document) {
+        return;
+    }
+    if (!m_document->findNode(m_lastAiResultLayerId)) {
+        m_aiCompareHidLayer = false;
+        m_lastAiResultLayerId = QUuid();
+        if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
+            aiTool->setResultLayerId(QUuid());
+        }
+    }
 }
 
 void PaintingRestoreWorkspace::dispatchAiRestoreStage2(const QString& prompt)
@@ -2144,65 +2432,83 @@ void PaintingRestoreWorkspace::dispatchAiRestoreStage2(const QString& prompt)
         return;
     }
 
-    const QString finalPrompt = prepareDualImageEditPrompt(prompt, m_pendingAiJob.usedVlPrompt);
+    // Seedream 5.5 采用纯净单图编辑模式（仅传干净原画 ROI，不传彩色标记图，彻底杜绝洋红污染与双图定位偏移）
+    const QString finalPrompt = prepareSingleImageEditPrompt(prompt, m_pendingAiJob.needVlPrompt);
     appendDebugLogLine(
         m_pendingAiJob.debugDumpDir,
-        QStringLiteral("[Stage2 Seedream Prompt]\n%1\n").arg(finalPrompt));
+        QStringLiteral("[Cluster %1/%2 Stage2 Seedream Single-Image Prompt]\n%3\n")
+            .arg(m_pendingAiJob.currentClusterIdx + 1U)
+            .arg(std::max<std::size_t>(1U, m_pendingAiJob.clusters.size()))
+            .arg(finalPrompt));
 
     ai::AiRestoreRequest req;
     req.roiImagePng = std::move(m_pendingAiJob.roiImageBytes);
     req.roiImageMimeType = m_pendingAiJob.roiImageMime;
     m_pendingAiJob.roiImageBytes.clear();
-    req.maskImagePng = std::move(m_pendingAiJob.markedImageBytes);
-    req.maskImageMimeType = m_pendingAiJob.markedImageMime;
-    m_pendingAiJob.markedImageBytes.clear();
-    req.roiBounds = m_pendingAiJob.roiCanvasRect;
-    req.apiImageSize = m_pendingAiJob.apiImageSize;
+    req.roiBounds = m_pendingAiJob.activeCluster.roiCanvasRect;
+    req.apiImageSize = m_pendingAiJob.activeCluster.apiImageSize;
     req.prompt = finalPrompt;
     req.strength = 0.85f;
 
     m_aiProvider->submitRestore(req);
 }
 
+void PaintingRestoreWorkspace::onAnalyzeAiRestorePrompt()
+{
+    startAiRestoreJob(true);
+}
+
 void PaintingRestoreWorkspace::onExecuteAiRestore()
 {
+    startAiRestoreJob(false);
+}
+
+bool PaintingRestoreWorkspace::startAiRestoreJob(bool promptOnly)
+{
     if (!m_document || !m_aiProvider || !m_aiPromptProvider || isAiRestorePipelineBusy()) {
-        return;
+        return false;
     }
 
     auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
     if (!aiTool) {
-        return;
+        return false;
     }
 
-    // 若尚未手动涂抹但文档有活动选区，自动载入当前选区为待修复区域
+    // 若当前处于「对比原图」状态先恢复，防止底层采样遗漏
+    if (aiTool->isComparingOriginal()) {
+        aiTool->setComparingOriginal(false);
+    }
+
+    // 若尚未手动框选/涂抹但文档有活动选区，自动载入当前选区为待修复区域
     if (!aiTool->hasMask() && !m_document->selection()->isEmpty()) {
         aiTool->loadMaskFromDocumentSelection(*m_document);
     }
 
     if (!aiTool->hasMask()) {
-        const QString msg = QStringLiteral("请先用画笔在画布上涂抹需要 AI 修复的区域");
+        const QString msg = (aiTool->selectionMode() == editor::AiRestoreSelectionMode::Box)
+            ? QStringLiteral("请先在画布上拖拽框选需要 AI 修复的区域")
+            : QStringLiteral("请先用画笔在画布上涂抹需要 AI 修复的区域");
         aiTool->setStatusHint(msg);
         m_inspector->setAiStatusMessage(msg, true);
-        return;
+        return false;
     }
 
     if (!m_document->hasVisibleContent()) {
         const QString msg = QStringLiteral("当前画布无可见书画内容，无法执行 AI 修复");
         aiTool->setStatusHint(msg);
         m_inspector->setAiStatusMessage(msg, true);
-        return;
+        return false;
     }
 
-    if (!aiTool->outputToNewLayer() && !m_document->canPaintOnActiveLayer()) {
+    if (!promptOnly && !aiTool->outputToNewLayer() && !m_document->canPaintOnActiveLayer()) {
         const QString msg = QStringLiteral("当前图层已锁定或非栅格图层：请解锁或切换为「融合到新建图层」");
         aiTool->setStatusHint(msg);
         m_inspector->setAiStatusMessage(msg, true);
-        return;
+        return false;
     }
 
     const QString userPrompt = aiTool->customPrompt().trimmed();
-    const bool needVlPrompt = userPrompt.isEmpty();
+    const bool needVlPrompt = promptOnly || userPrompt.isEmpty();
 
     auto isLocalHost = [](const QString& endpointUrl) {
         const QString hostLower = QUrl(endpointUrl.trimmed()).host().trimmed().toLower();
@@ -2212,11 +2518,11 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
     };
 
     const ai::AiEndpointConfig editCfg = m_aiProvider->config();
-    if (editCfg.apiKey.trimmed().isEmpty() && !isLocalHost(editCfg.endpointUrl)) {
+    if (!promptOnly && editCfg.apiKey.trimmed().isEmpty() && !isLocalHost(editCfg.endpointUrl)) {
         const QString msg = QStringLiteral("请先在「AI 配置」中填写火山方舟 ARK API Key");
         aiTool->setStatusHint(msg);
         m_inspector->setAiStatusMessage(msg, true);
-        return;
+        return false;
     }
     if (needVlPrompt) {
         const ai::AiRestorePromptConfig promptCfg = m_aiPromptProvider->config();
@@ -2224,7 +2530,7 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
             const QString msg = QStringLiteral("请先在「AI 配置」中填写火山方舟 ARK API Key");
             aiTool->setStatusHint(msg);
             m_inspector->setAiStatusMessage(msg, true);
-            return;
+            return false;
         }
     }
 
@@ -2232,60 +2538,24 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
     const QRect maskBounds = aiTool->maskBounds().intersected(canvasRect);
     auto maskSnapshot = aiTool->maskDeviceSnapshot();
     if (maskBounds.isEmpty() || !maskSnapshot) {
-        return;
+        return false;
     }
 
-    // 自动扩大涂抹区域上下文视野，保留充足周边画面细节供模型理解构图与纹理
-    const QRect roiRect = editor::AiRestoreTool::computeExpandedContextRoi(maskBounds, m_document->canvasSize());
-    if (roiRect.isEmpty()) {
-        return;
+    const bool isBoxMode = (aiTool->selectionMode() == editor::AiRestoreSelectionMode::Box);
+    std::vector<QRect> clusters;
+    if (isBoxMode) {
+        clusters.push_back(maskBounds);
+    } else {
+        // 涂抹模式执行 1GB 大图安全的稀疏连通域聚类拆分：相距较远的多处涂抹自动拆为独立局部小块依次修复
+        clusters = editor::AiRestoreTool::computeMaskClusters(*maskSnapshot, maskBounds, m_document->canvasSize());
+        if (clusters.empty()) {
+            clusters.push_back(maskBounds);
+        }
+    }
+    if (promptOnly && clusters.size() > 1U) {
+        clusters.resize(1U);
     }
 
-    const doc::CompositeBuffer origComp = m_document->projection()->compositeSampleRegion(
-        *m_document,
-        doc::SampleScope::AllLayers,
-        m_document->activeGroupId(),
-        m_document->activeLayerId(),
-        roiRect);
-    if (origComp.isEmpty()) {
-        const QString msg = QStringLiteral("提取修复区域图像上下文失败");
-        aiTool->setStatusHint(msg);
-        m_inspector->setAiStatusMessage(msg, true);
-        return;
-    }
-
-    const QSize apiSize = computeSeedreamApiImageSize(roiRect.size());
-
-    // 1) 提取原生 1:1 局部画布上下文，并使用 Lanczos4(放大) / Area(缩小) 转换至 API 尺寸（若已 1:1 则零重采样）
-    QImage origRoiImg(roiRect.size(), QImage::Format_RGB888);
-    origRoiImg.fill(QColor(245, 240, 228));
-    {
-        const QImage premul(
-            origComp.pixels.data(),
-            origComp.width(),
-            origComp.height(),
-            origComp.bytesPerLine(),
-            QImage::Format_RGBA8888_Premultiplied);
-        QPainter p(&origRoiImg);
-        p.drawImage(0, 0, premul);
-    }
-
-    const QImage apiCleanImg = (origRoiImg.size() == apiSize)
-        ? origRoiImg
-        : resizeImageHighQuality(origRoiImg, apiSize).convertToFormat(QImage::Format_RGB888);
-
-    // 2) 生成同构图双图视觉标记图（图2：半透明亮洋红涂抹 + 细轮廓框），精准向 VL 与 Seedream 5.5 锁定待修区
-    const QImage apiMarkedImg = buildVisualMarkedOverlayImage(apiCleanImg, *maskSnapshot, roiRect);
-    const QRect normMaskBox = computeNormalizedMaskBox1000(maskBounds, roiRect);
-
-    // 3) 优先编码无损 PNG（单图 >7MB 时才回退 Q96 JPEG，避免 3K 噪点古画触发方舟体积上限）
-    constexpr int kSeedreamMaxImageBytes = 7 * 1024 * 1024;
-    QString roiMime = QStringLiteral("image/png");
-    QByteArray roiPayload = encodeImageForArkPayload(apiCleanImg, kSeedreamMaxImageBytes, &roiMime);
-    QString markedMime = QStringLiteral("image/png");
-    QByteArray markedPayload = encodeImageForArkPayload(apiMarkedImg, kSeedreamMaxImageBytes, &markedMime);
-
-    // 4) 若开启调试环境变量 YUNHUA_AI_DEBUG_DIR，自动落盘全链路中间图与提示词以便核验
     QString debugDumpDir;
     const QString debugRoot = qEnvironmentVariable("YUNHUA_AI_DEBUG_DIR").trimmed();
     if (!debugRoot.isEmpty()) {
@@ -2294,19 +2564,15 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
         const QString subName = QStringLiteral("painting_%1").arg(stamp);
         if (dir.mkpath(subName)) {
             debugDumpDir = dir.filePath(subName);
-            origRoiImg.save(QDir(debugDumpDir).filePath(QStringLiteral("01_orig_roi.png")), "PNG");
-            apiCleanImg.save(QDir(debugDumpDir).filePath(QStringLiteral("02_api_clean_roi.png")), "PNG");
-            apiMarkedImg.save(QDir(debugDumpDir).filePath(QStringLiteral("03_api_marked_roi.png")), "PNG");
             appendDebugLogLine(
                 debugDumpDir,
-                QStringLiteral("canvas=%1x%2 | roi=(%3,%4 %5x%6) | mask=(%7,%8 %9x%10) | normBox1000=[%11,%12,%13,%14] | apiSize=%15x%16 | needVl=%17\n")
+                QStringLiteral("canvas=%1x%2 | mode=%3 | clusters=%4 | intent=%5 | promptOnly=%6\n")
                     .arg(m_document->canvasSize().width())
                     .arg(m_document->canvasSize().height())
-                    .arg(roiRect.left()).arg(roiRect.top()).arg(roiRect.width()).arg(roiRect.height())
-                    .arg(maskBounds.left()).arg(maskBounds.top()).arg(maskBounds.width()).arg(maskBounds.height())
-                    .arg(normMaskBox.left()).arg(normMaskBox.top()).arg(normMaskBox.right()).arg(normMaskBox.bottom())
-                    .arg(apiSize.width()).arg(apiSize.height())
-                    .arg(needVlPrompt ? 1 : 0));
+                    .arg(isBoxMode ? QStringLiteral("box") : QStringLiteral("brush"))
+                    .arg(clusters.size())
+                    .arg(static_cast<int>(aiTool->restoreIntent()))
+                    .arg(promptOnly ? 1 : 0));
         }
     }
 
@@ -2314,82 +2580,330 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
         ? core::AppSettingsData::defaultAiModelName()
         : editCfg.model.trimmed();
 
-    // 当未显式设置羽化时，按涂抹尺寸自动给 2..8px 柔和羽化，杜绝硬边贴图感
-    const int toolFeather = aiTool->featherRadius();
-    const int effectiveFeather = (toolFeather > 0)
-        ? toolFeather
-        : std::clamp(std::min(maskBounds.width(), maskBounds.height()) / 10, 2, 8);
+    ++m_aiJobToken;
+    m_aiCancelFlag = std::make_shared<std::atomic<bool>>(false);
 
-    m_pendingAiJob = PendingAiJob{
-        true,
-        roiRect,
-        maskBounds,
-        std::move(maskSnapshot),
-        aiTool->outputToNewLayer(),
-        static_cast<float>(aiTool->opacity()) / 100.0f,
-        effectiveFeather,
-        aiTool->seamlessColorMatch(),
-        modelName,
-        m_document->canvasSize(),
-        apiSize,
-        std::move(roiPayload),
-        roiMime,
-        std::move(markedPayload),
-        markedMime,
-        normMaskBox,
-        needVlPrompt,
-        debugDumpDir,
-    };
+    m_pendingAiJob = PendingAiJob{};
+    m_pendingAiJob.active = true;
+    m_pendingAiJob.promptOnly = promptOnly;
+    m_pendingAiJob.isBoxMode = isBoxMode;
+    m_pendingAiJob.outputToNewLayer = aiTool->outputToNewLayer();
+    m_pendingAiJob.opacity01 = static_cast<float>(aiTool->opacity()) / 100.0f;
+    m_pendingAiJob.userFeatherRadiusPx = aiTool->featherRadius();
+    m_pendingAiJob.seamlessColorMatch = aiTool->seamlessColorMatch();
+    m_pendingAiJob.intent = aiTool->restoreIntent();
+    m_pendingAiJob.userPrompt = userPrompt;
+    m_pendingAiJob.needVlPrompt = needVlPrompt;
+    m_pendingAiJob.modelName = modelName;
+    m_pendingAiJob.canvasSize = m_document->canvasSize();
+    m_pendingAiJob.maskSnapshot = std::move(maskSnapshot);
+    m_pendingAiJob.clusters = std::move(clusters);
+    m_pendingAiJob.currentClusterIdx = 0;
+    m_pendingAiJob.debugDumpDir = debugDumpDir;
 
-    // 手动填写了提示词 -> 直接跳过 VL 模型，携双图标记提交给 Seedream 执行精准局部修复
-    if (!needVlPrompt) {
-        const QString startText = QStringLiteral("正在提交局部修复区域至 %1...").arg(modelName);
-        aiTool->setBusyState(true, startText);
-        m_inspector->setAiBusyState(true, 5, startText);
-        dispatchAiRestoreStage2(userPrompt);
+    startCurrentAiClusterPrep();
+    return true;
+}
+
+void PaintingRestoreWorkspace::startCurrentAiClusterPrep()
+{
+    if (!m_pendingAiJob.active || !m_document || !m_pendingAiJob.maskSnapshot) {
+        onCancelAiRestore();
+        return;
+    }
+    if (m_pendingAiJob.currentClusterIdx >= m_pendingAiJob.clusters.size()) {
+        finishAiRestoreBatch();
         return;
     }
 
-    // 留空提示词 -> 步骤 1/2：将「干净原画(图1) + 红色涂抹标记图(图2) + 归一化坐标」提交给 VL 生成局部修补指令
-    QImage vlCleanImg = apiCleanImg;
-    QImage vlMarkedImg = apiMarkedImg;
-    const int apiMaxSide = std::max(apiCleanImg.width(), apiCleanImg.height());
-    if (apiMaxSide > 1536) {
-        const double s = 1536.0 / static_cast<double>(apiMaxSide);
-        const QSize vlSize(
-            std::max(64, static_cast<int>(std::lround(apiCleanImg.width() * s))),
-            std::max(64, static_cast<int>(std::lround(apiCleanImg.height() * s))));
-        vlCleanImg = resizeImageHighQuality(apiCleanImg, vlSize).convertToFormat(QImage::Format_RGB888);
-        vlMarkedImg = resizeImageHighQuality(apiMarkedImg, vlSize).convertToFormat(QImage::Format_RGB888);
+    auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
+    const QRect clusterBounds = m_pendingAiJob.clusters[m_pendingAiJob.currentClusterIdx];
+    const editor::AiRestoreSelectionMode selMode = m_pendingAiJob.isBoxMode
+        ? editor::AiRestoreSelectionMode::Box
+        : editor::AiRestoreSelectionMode::Brush;
+
+    const QRect roiRect = editor::AiRestoreTool::computeExpandedContextRoi(
+        clusterBounds, m_document->canvasSize(), selMode);
+    if (roiRect.isEmpty()) {
+        onCancelAiRestore();
+        return;
     }
 
-    constexpr int kVlMaxImageBytes = 4 * 1024 * 1024;
-    QString vlCleanMime = QStringLiteral("image/png");
-    QByteArray vlCleanBytes = encodeImageForArkPayload(vlCleanImg, kVlMaxImageBytes, &vlCleanMime);
-    QString vlMarkedMime = QStringLiteral("image/png");
-    QByteArray vlMarkedBytes = encodeImageForArkPayload(vlMarkedImg, kVlMaxImageBytes, &vlMarkedMime);
+    const doc::SampleScope sampleScope = m_pendingAiJob.outputToNewLayer
+        ? doc::SampleScope::AllLayers
+        : doc::SampleScope::CurrentAndBelow;
+    doc::CompositeBuffer origComp = m_document->projection()->compositeSampleRegion(
+        *m_document,
+        sampleScope,
+        m_document->activeGroupId(),
+        m_document->activeLayerId(),
+        roiRect);
+    if (origComp.isEmpty()) {
+        const QString msg = QStringLiteral("提取修复区域图像上下文失败");
+        onCancelAiRestore();
+        if (aiTool) aiTool->setStatusHint(msg);
+        if (m_inspector) m_inspector->setAiStatusMessage(msg, true);
+        return;
+    }
 
-    const QString startText = QStringLiteral("步骤 1/2：正在调用 VL 模型分析涂抹破损区域并生成局部修补指令...");
-    aiTool->setBusyState(true, startText);
-    m_inspector->setAiBusyState(true, 6, startText);
+    const int roiW = roiRect.width();
+    const int roiH = roiRect.height();
+    const int roiStride = roiW * 4;
+    const std::size_t roiBytes = static_cast<std::size_t>(roiW) * static_cast<std::size_t>(roiH) * 4U;
 
-    ai::AiRestorePromptRequest promptReq;
-    promptReq.imageBytes = std::move(vlCleanBytes);
-    promptReq.mimeType = vlCleanMime;
-    promptReq.markedImageBytes = std::move(vlMarkedBytes);
-    promptReq.markedMimeType = vlMarkedMime;
-    promptReq.scene = ai::RestorePromptScene::LocalInpaint;
-    promptReq.normalizedMaskBox1000 = normMaskBox;
-    m_aiPromptProvider->submitGeneratePrompt(promptReq);
+    // 读取当前分块的隔离蒙版：屏蔽超出 clusterBounds 的其他远端分块像素，避免邻近 ROI 重叠干扰
+    std::vector<std::uint8_t> maskAlpha(static_cast<std::size_t>(roiW) * static_cast<std::size_t>(roiH), 0);
+    m_pendingAiJob.maskSnapshot->readRect(roiRect, maskAlpha.data(), roiW);
+    if (!m_pendingAiJob.isBoxMode && m_pendingAiJob.clusters.size() > 1U) {
+        const QRect localKeep = clusterBounds.intersected(roiRect).translated(-roiRect.topLeft());
+        for (int y = 0; y < roiH; ++y) {
+            std::uint8_t* row = maskAlpha.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(roiW);
+            if (y < localKeep.top() || y > localKeep.bottom()) {
+                std::memset(row, 0, static_cast<std::size_t>(roiW));
+                continue;
+            }
+            for (int x = 0; x < roiW; ++x) {
+                if (x < localKeep.left() || x > localKeep.right()) {
+                    row[x] = 0;
+                }
+            }
+        }
+    }
+
+    // 融合到当前图层时预先快照当前图层底图，供后台工作线程零阻塞融合
+    std::vector<std::uint8_t> dstBaseBuf(roiBytes, 0);
+    if (!m_pendingAiJob.outputToNewLayer) {
+        auto group = m_document->activeGroup();
+        auto layer = m_document->activeLayer();
+        if (group && layer && layer->type() == doc::LayerType::Raster) {
+            const auto* activeRaster = static_cast<const doc::RasterLayer*>(layer.get());
+            const QPoint totalOffset = group->offset() + activeRaster->offset();
+            activeRaster->paintDeviceForRead()->readRect(roiRect.translated(-totalOffset), dstBaseBuf.data(), roiStride);
+        }
+    }
+
+    const QSize apiSize = computeSeedreamApiImageSize(roiRect.size());
+    const QRect normMaskBox = computeNormalizedMaskBox1000(clusterBounds, roiRect);
+    const int autoFeatherMin = m_pendingAiJob.isBoxMode ? 4 : 3;
+    const int autoFeatherMax = m_pendingAiJob.isBoxMode ? 12 : 8;
+    const int effectiveFeather = (m_pendingAiJob.userFeatherRadiusPx > 0)
+        ? m_pendingAiJob.userFeatherRadiusPx
+        : std::clamp(std::min(clusterBounds.width(), clusterBounds.height()) / 12, autoFeatherMin, autoFeatherMax);
+
+    MediumContextMipSnapshot ctxSnap;
+    if (m_pendingAiJob.needVlPrompt) {
+        ctxSnap = captureMediumContextMipSnapshot(*m_document, roiRect);
+    }
+
+    m_pendingAiJob.activeCluster = AiClusterTask{
+        clusterBounds,
+        roiRect,
+        apiSize,
+        normMaskBox,
+        effectiveFeather,
+        origComp.pixels,
+        std::move(dstBaseBuf),
+        maskAlpha,
+    };
+
+    const QString prepText = formatClusterStatusPrefix(QStringLiteral("正在后台预处理并编码高清修复区域..."));
+    const int prepPct = mapClusterProgressPercent(3);
+    if (aiTool) {
+        aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(prepText).arg(prepPct));
+    }
+    if (m_inspector) {
+        m_inspector->setAiBusyState(true, prepPct, prepText);
+    }
+
+    // 后台工作线程执行重采样、定位高亮绘制、中景图绘制与 PNG/JPEG 编码，3K 大图全程不阻塞主界面
+    const std::uint64_t jobToken = m_aiJobToken;
+    auto cancelFlag = m_aiCancelFlag;
+    QPointer<PaintingRestoreWorkspace> self(this);
+    const bool promptOnly = m_pendingAiJob.promptOnly;
+    const bool needVlPrompt = m_pendingAiJob.needVlPrompt;
+    const bool isBoxMode = m_pendingAiJob.isBoxMode;
+    const QString debugDumpDir = m_pendingAiJob.debugDumpDir;
+    const std::size_t clusterIdx = m_pendingAiJob.currentClusterIdx;
+    auto origPixelsCopy = std::move(origComp.pixels);
+
+    m_aiWorkerBusy = true;
+    std::thread([self, jobToken, cancelFlag, promptOnly, needVlPrompt, isBoxMode,
+                 debugDumpDir, clusterIdx, roiRect, clusterBounds, apiSize, normMaskBox,
+                 origPixelsCopy = std::move(origPixelsCopy),
+                 maskAlpha = std::move(maskAlpha),
+                 ctxSnap = std::move(ctxSnap)]() mutable {
+        struct PrepResult {
+            bool ok = false;
+            QByteArray roiPayload;
+            QString roiMime;
+            QByteArray vlCleanBytes;
+            QString vlCleanMime;
+            QByteArray vlMarkedBytes;
+            QString vlMarkedMime;
+            QByteArray vlCtxBytes;
+            QRect normCtxRoiBox;
+        };
+        PrepResult res;
+
+        auto cancelled = [&]() {
+            return !cancelFlag || cancelFlag->load(std::memory_order_acquire);
+        };
+
+        if (!cancelled()) {
+            QImage origRoiImg(roiRect.size(), QImage::Format_RGB888);
+            origRoiImg.fill(QColor(245, 240, 228));
+            {
+                const QImage premul(
+                    origPixelsCopy.data(),
+                    roiRect.width(),
+                    roiRect.height(),
+                    roiRect.width() * 4,
+                    QImage::Format_RGBA8888_Premultiplied);
+                QPainter p(&origRoiImg);
+                p.drawImage(0, 0, premul);
+            }
+
+            const QImage apiCleanImg = (origRoiImg.size() == apiSize)
+                ? origRoiImg
+                : resizeImageHighQuality(origRoiImg, apiSize).convertToFormat(QImage::Format_RGB888);
+
+            if (!cancelled() && !promptOnly) {
+                constexpr int kSeedreamMaxImageBytes = 7 * 1024 * 1024;
+                res.roiMime = QStringLiteral("image/png");
+                res.roiPayload = encodeImageForArkPayload(apiCleanImg, kSeedreamMaxImageBytes, &res.roiMime);
+            }
+
+            QImage vlMarkedImg;
+            QImage vlContextImg;
+            if (!cancelled() && needVlPrompt) {
+                vlMarkedImg = buildVlTargetHighlightImage(apiCleanImg, maskAlpha, roiRect, clusterBounds, isBoxMode);
+                vlContextImg = renderMediumContextThumbnailFromSnapshot(ctxSnap, roiRect, &res.normCtxRoiBox);
+
+                QImage vlCleanImg = apiCleanImg;
+                const int apiMaxSide = std::max(apiCleanImg.width(), apiCleanImg.height());
+                if (apiMaxSide > 1536) {
+                    const double s = 1536.0 / static_cast<double>(apiMaxSide);
+                    const QSize vlSize(
+                        std::max(64, static_cast<int>(std::lround(apiCleanImg.width() * s))),
+                        std::max(64, static_cast<int>(std::lround(apiCleanImg.height() * s))));
+                    vlCleanImg = resizeImageHighQuality(apiCleanImg, vlSize).convertToFormat(QImage::Format_RGB888);
+                    vlMarkedImg = resizeImageHighQuality(vlMarkedImg, vlSize).convertToFormat(QImage::Format_RGB888);
+                }
+
+                constexpr int kVlMaxImageBytes = 4 * 1024 * 1024;
+                res.vlCleanMime = QStringLiteral("image/png");
+                res.vlCleanBytes = encodeImageForArkPayload(vlCleanImg, kVlMaxImageBytes, &res.vlCleanMime);
+                res.vlMarkedMime = QStringLiteral("image/png");
+                res.vlMarkedBytes = encodeImageForArkPayload(vlMarkedImg, kVlMaxImageBytes, &res.vlMarkedMime);
+
+                if (!vlContextImg.isNull()) {
+                    QBuffer buf(&res.vlCtxBytes);
+                    buf.open(QIODevice::WriteOnly);
+                    vlContextImg.save(&buf, "JPEG", 85);
+                }
+            }
+
+            if (!cancelled() && !debugDumpDir.isEmpty()) {
+                const QString pfx = (clusterIdx > 0U)
+                    ? QStringLiteral("c%1_").arg(clusterIdx + 1U)
+                    : QString();
+                origRoiImg.save(QDir(debugDumpDir).filePath(pfx + QStringLiteral("01_orig_roi.png")), "PNG");
+                apiCleanImg.save(QDir(debugDumpDir).filePath(pfx + QStringLiteral("02_api_clean_roi.png")), "PNG");
+                if (!vlMarkedImg.isNull()) {
+                    vlMarkedImg.save(QDir(debugDumpDir).filePath(pfx + QStringLiteral("03_vl_target_highlight.png")), "PNG");
+                }
+                if (!vlContextImg.isNull()) {
+                    vlContextImg.save(QDir(debugDumpDir).filePath(pfx + QStringLiteral("03b_vl_medium_context.jpg")), "JPEG", 85);
+                }
+                appendDebugLogLine(
+                    debugDumpDir,
+                    QStringLiteral("[Cluster %1] roi=(%2,%3 %4x%5) | target=(%6,%7 %8x%9) | normBox1000=[%10,%11,%12,%13] | apiSize=%14x%15 | hasCtx=%16\n")
+                        .arg(clusterIdx + 1U)
+                        .arg(roiRect.left()).arg(roiRect.top()).arg(roiRect.width()).arg(roiRect.height())
+                        .arg(clusterBounds.left()).arg(clusterBounds.top()).arg(clusterBounds.width()).arg(clusterBounds.height())
+                        .arg(normMaskBox.left()).arg(normMaskBox.top()).arg(normMaskBox.right()).arg(normMaskBox.bottom())
+                        .arg(apiSize.width()).arg(apiSize.height())
+                        .arg(vlContextImg.isNull() ? 0 : 1));
+            }
+
+            res.ok = !cancelled() && (promptOnly || !res.roiPayload.isEmpty());
+        }
+
+        if (!self) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self,
+            [self, jobToken, cancelFlag, res = std::move(res)]() mutable {
+                if (!self) {
+                    return;
+                }
+                if (jobToken != self->m_aiJobToken || !self->m_pendingAiJob.active
+                    || !cancelFlag || cancelFlag->load(std::memory_order_acquire)) {
+                    return;
+                }
+                self->m_aiWorkerBusy = false;
+                auto* tool = dynamic_cast<editor::AiRestoreTool*>(
+                    self->m_toolManager->tool(editor::ToolId::AiAutoRestore));
+
+                if (!res.ok) {
+                    const QString err = QStringLiteral("预处理修复区域图像失败");
+                    self->onCancelAiRestore();
+                    if (tool) tool->setStatusHint(err);
+                    if (self->m_inspector) self->m_inspector->setAiStatusMessage(err, true);
+                    return;
+                }
+
+                self->m_pendingAiJob.roiImageBytes = std::move(res.roiPayload);
+                self->m_pendingAiJob.roiImageMime = res.roiMime;
+
+                if (!self->m_pendingAiJob.needVlPrompt) {
+                    const QString startText = self->formatClusterStatusPrefix(
+                        QStringLiteral("正在提交纯净局部原图至 %1...").arg(self->m_pendingAiJob.modelName));
+                    const int pct = self->mapClusterProgressPercent(8);
+                    if (tool) tool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(startText).arg(pct));
+                    if (self->m_inspector) self->m_inspector->setAiBusyState(true, pct, startText);
+                    self->dispatchAiRestoreStage2(self->m_pendingAiJob.userPrompt);
+                    return;
+                }
+
+                const QString startText = self->m_pendingAiJob.promptOnly
+                    ? QStringLiteral("正在调用 VL 模型分析画面并生成修复提示词...")
+                    : self->formatClusterStatusPrefix(QStringLiteral("步骤 1/2：正在调用 VL 模型分析选区并生成修复指令..."));
+                const int pct = self->mapClusterProgressPercent(6);
+                if (tool) tool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(startText).arg(pct));
+                if (self->m_inspector) self->m_inspector->setAiBusyState(true, pct, startText);
+
+                ai::AiRestorePromptRequest promptReq;
+                promptReq.imageBytes = std::move(res.vlCleanBytes);
+                promptReq.mimeType = res.vlCleanMime;
+                promptReq.markedImageBytes = std::move(res.vlMarkedBytes);
+                promptReq.markedMimeType = res.vlMarkedMime;
+                promptReq.contextImageBytes = std::move(res.vlCtxBytes);
+                promptReq.contextMimeType = QStringLiteral("image/jpeg");
+                promptReq.normalizedContextRoiBox1000 = res.normCtxRoiBox;
+                promptReq.scene = ai::RestorePromptScene::LocalInpaint;
+                promptReq.intent = self->m_pendingAiJob.intent;
+                promptReq.singleImageEditTarget = true;
+                promptReq.enableReasoning = true;
+                promptReq.normalizedMaskBox1000 = self->m_pendingAiJob.activeCluster.normMaskBox1000;
+                if (self->m_pendingAiJob.promptOnly && !self->m_pendingAiJob.userPrompt.isEmpty()) {
+                    promptReq.userGuidance = self->m_pendingAiJob.userPrompt;
+                }
+                self->m_aiPromptProvider->submitGeneratePrompt(promptReq);
+            },
+            Qt::QueuedConnection);
+    }).detach();
 }
 
 void PaintingRestoreWorkspace::onCancelAiRestore()
 {
-    m_pendingAiJob.active = false;
-    m_pendingAiJob.roiImageBytes.clear();
-    m_pendingAiJob.markedImageBytes.clear();
-    m_pendingAiJob.usedVlPrompt = false;
-    m_pendingAiJob.debugDumpDir.clear();
+    ++m_aiJobToken;
+    if (m_aiCancelFlag) {
+        m_aiCancelFlag->store(true, std::memory_order_release);
+    }
+    m_aiWorkerBusy = false;
+    m_pendingAiJob = PendingAiJob{};
     if (m_aiPromptProvider && m_aiPromptProvider->isBusy()) {
         m_aiPromptProvider->cancelCurrent();
     }
@@ -2409,10 +2923,16 @@ void PaintingRestoreWorkspace::onAiPromptProgress(int percent, const QString& st
     if (!m_pendingAiJob.active) {
         return;
     }
-    const int mappedPct = 6 + (std::clamp(percent, 0, 100) * 34) / 100;
-    const QString text = statusText.trimmed().isEmpty()
-        ? QStringLiteral("步骤 1/2：正在分析画面并生成修复提示词...")
-        : QStringLiteral("步骤 1/2：%1").arg(statusText.trimmed());
+    const int clusterPct = m_pendingAiJob.promptOnly
+        ? std::clamp(percent, 5, 98)
+        : (6 + (std::clamp(percent, 0, 100) * 34) / 100);
+    const int mappedPct = mapClusterProgressPercent(clusterPct);
+    const QString rawText = m_pendingAiJob.promptOnly
+        ? (statusText.trimmed().isEmpty() ? QStringLiteral("正在分析画面并生成修复提示词...") : statusText.trimmed())
+        : (statusText.trimmed().isEmpty()
+               ? QStringLiteral("步骤 1/2：正在分析画面并生成修复提示词...")
+               : QStringLiteral("步骤 1/2：%1").arg(statusText.trimmed()));
+    const QString text = formatClusterStatusPrefix(rawText);
     if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
         aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(text).arg(mappedPct));
     }
@@ -2427,51 +2947,65 @@ void PaintingRestoreWorkspace::onAiPromptCompleted(const ai::AiRestorePromptResu
         return;
     }
     auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
+    const bool promptOnly = m_pendingAiJob.promptOnly;
 
     if (result.cancelled) {
-        m_pendingAiJob.active = false;
-        m_pendingAiJob.roiImageBytes.clear();
-        m_pendingAiJob.markedImageBytes.clear();
-        m_pendingAiJob.usedVlPrompt = false;
-        m_pendingAiJob.debugDumpDir.clear();
-        if (aiTool) aiTool->setBusyState(false);
-        if (m_inspector) m_inspector->setAiBusyState(false);
+        onCancelAiRestore();
         return;
     }
 
     if (!result.ok || result.generatedPrompt.trimmed().isEmpty()) {
-        m_pendingAiJob.active = false;
-        m_pendingAiJob.roiImageBytes.clear();
-        m_pendingAiJob.markedImageBytes.clear();
-        m_pendingAiJob.usedVlPrompt = false;
-        m_pendingAiJob.debugDumpDir.clear();
         const QString err = result.errorMessage.trimmed().isEmpty()
             ? QStringLiteral("生成修复提示词失败，请检查网络与 AI 配置后重试")
             : QStringLiteral("生成修复提示词失败：%1").arg(result.errorMessage.trimmed());
+        onCancelAiRestore();
         if (aiTool) {
-            aiTool->setBusyState(false);
             aiTool->setStatusHint(err);
         }
         if (m_inspector) {
-            m_inspector->setAiBusyState(false);
             m_inspector->setAiStatusMessage(err, true);
         }
         return;
     }
 
+    const QString generatedPrompt = result.generatedPrompt.trimmed();
     appendDebugLogLine(
         m_pendingAiJob.debugDumpDir,
-        QStringLiteral("[Stage1 VL Prompt (%1)]\n%2\n").arg(result.modelName, result.generatedPrompt.trimmed()));
+        QStringLiteral("[Cluster %1 Stage1 VL Prompt (%2)]\n%3\n")
+            .arg(m_pendingAiJob.currentClusterIdx + 1U)
+            .arg(result.modelName, generatedPrompt));
 
-    const QString stage2Text = QStringLiteral("步骤 2/2：修复提示词已生成，正在提交 %1 修复...")
-                                   .arg(m_pendingAiJob.modelName);
+    // 单分块或仅生成提示词模式时，将 VL 提示词回显到面板文本框方便查看与微调
+    if (promptOnly || m_pendingAiJob.clusters.size() <= 1U) {
+        m_lastAutoGeneratedPrompt = generatedPrompt;
+        m_lastAutoPromptBounds = m_pendingAiJob.activeCluster.clusterBoundsCanvas;
+        if (aiTool) {
+            aiTool->setCustomPrompt(generatedPrompt);
+        }
+    }
+
+    if (promptOnly) {
+        m_pendingAiJob = PendingAiJob{};
+        if (aiTool) {
+            aiTool->setBusyState(false);
+        }
+        if (m_inspector) {
+            m_inspector->setAiBusyState(false);
+            m_inspector->setAiStatusMessage(QStringLiteral("提示词已生成，可直接预览微调后点击「执行 AI 修复」"), false);
+        }
+        return;
+    }
+
+    const QString stage2Text = formatClusterStatusPrefix(
+        QStringLiteral("步骤 2/2：修复提示词已生成，正在提交 %1 单图修复...").arg(m_pendingAiJob.modelName));
+    const int stage2Pct = mapClusterProgressPercent(42);
     if (aiTool) {
-        aiTool->setBusyState(true, stage2Text);
+        aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(stage2Text).arg(stage2Pct));
     }
     if (m_inspector) {
-        m_inspector->setAiBusyState(true, 45, stage2Text);
+        m_inspector->setAiBusyState(true, stage2Pct, stage2Text);
     }
-    dispatchAiRestoreStage2(result.generatedPrompt.trimmed());
+    dispatchAiRestoreStage2(generatedPrompt);
 }
 
 void PaintingRestoreWorkspace::onAiRestoreProgress(int percent, const QString& statusText)
@@ -2480,12 +3014,14 @@ void PaintingRestoreWorkspace::onAiRestoreProgress(int percent, const QString& s
         return;
     }
     const int clampedPct = std::clamp(percent, 0, 100);
-    const int displayPct = m_pendingAiJob.usedVlPrompt
-        ? (45 + (clampedPct * 54) / 100)
-        : clampedPct;
-    const QString displayText = (m_pendingAiJob.usedVlPrompt && !statusText.trimmed().isEmpty())
+    const int clusterPct = m_pendingAiJob.needVlPrompt
+        ? (42 + (clampedPct * 48) / 100)
+        : (8 + (clampedPct * 82) / 100);
+    const int displayPct = mapClusterProgressPercent(clusterPct);
+    const QString rawText = (m_pendingAiJob.needVlPrompt && !statusText.trimmed().isEmpty())
         ? QStringLiteral("步骤 2/2：%1").arg(statusText.trimmed())
         : statusText;
+    const QString displayText = formatClusterStatusPrefix(rawText);
     if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
         aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(displayText).arg(displayPct));
     }
@@ -2496,12 +3032,201 @@ void PaintingRestoreWorkspace::onAiRestoreProgress(int percent, const QString& s
 
 void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& result)
 {
-    const PendingAiJob job = m_pendingAiJob;
-    m_pendingAiJob.active = false;
-    m_pendingAiJob.roiImageBytes.clear();
-    m_pendingAiJob.markedImageBytes.clear();
-    m_pendingAiJob.usedVlPrompt = false;
-    m_pendingAiJob.debugDumpDir.clear();
+    if (!m_pendingAiJob.active) {
+        return;
+    }
+    auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
+
+    if (!result.ok) {
+        const QString err = result.errorMessage.isEmpty()
+            ? QStringLiteral("AI 修复请求失败")
+            : result.errorMessage;
+        onCancelAiRestore();
+        if (aiTool) {
+            aiTool->setStatusHint(err);
+        }
+        if (m_inspector) {
+            m_inspector->setAiStatusMessage(err, true);
+        }
+        return;
+    }
+
+    if (!m_document || m_document->canvasSize() != m_pendingAiJob.canvasSize) {
+        onCancelAiRestore();
+        return;
+    }
+
+    const QString blendText = formatClusterStatusPrefix(QStringLiteral("正在后台执行亚像素配准与无缝融合..."));
+    const int blendPct = mapClusterProgressPercent(92);
+    if (aiTool) {
+        aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(blendText).arg(blendPct));
+    }
+    if (m_inspector) {
+        m_inspector->setAiBusyState(true, blendPct, blendText);
+    }
+
+    // 后台工作线程执行图像解码、宽高比安全重采样、亚像素配准与多重网格谐波融合，杜绝 3K 大图主线程卡顿
+    const std::uint64_t jobToken = m_aiJobToken;
+    auto cancelFlag = m_aiCancelFlag;
+    QPointer<PaintingRestoreWorkspace> self(this);
+    const QByteArray restoredBytes = result.restoredImagePng;
+    AiClusterTask task = std::move(m_pendingAiJob.activeCluster);
+    const float opacity01 = m_pendingAiJob.opacity01;
+    const bool seamlessColorMatch = m_pendingAiJob.seamlessColorMatch;
+    const QString debugDumpDir = m_pendingAiJob.debugDumpDir;
+    const std::size_t clusterIdx = m_pendingAiJob.currentClusterIdx;
+
+    m_aiWorkerBusy = true;
+    std::thread([self, jobToken, cancelFlag, restoredBytes, task = std::move(task),
+                 opacity01, seamlessColorMatch, debugDumpDir, clusterIdx]() mutable {
+        struct PostResult {
+            bool ok = false;
+            QString errorMsg;
+            doc::PrecomputedAiPatch patch;
+        };
+        PostResult post;
+
+        auto cancelled = [&]() {
+            return !cancelFlag || cancelFlag->load(std::memory_order_acquire);
+        };
+
+        if (!cancelled()) {
+            QImage restoredImg = QImage::fromData(restoredBytes);
+            if (restoredImg.isNull()) {
+                post.errorMsg = QStringLiteral("无法解码 AI 返回的修复结果图像");
+            } else {
+                const QString pfx = (clusterIdx > 0U)
+                    ? QStringLiteral("c%1_").arg(clusterIdx + 1U)
+                    : QString();
+                if (!debugDumpDir.isEmpty()) {
+                    restoredImg.save(QDir(debugDumpDir).filePath(pfx + QStringLiteral("05_seedream_raw.png")), "PNG");
+                }
+
+                const QImage premul = alignReturnedAspectAndResize(restoredImg, task.roiCanvasRect.size());
+                if (premul.isNull()) {
+                    post.errorMsg = QStringLiteral("重采样 AI 修复结果图像失败");
+                } else if (!cancelled()) {
+                    if (!debugDumpDir.isEmpty()) {
+                        premul.save(QDir(debugDumpDir).filePath(pfx + QStringLiteral("06_resized_to_roi.png")), "PNG");
+                    }
+
+                    const int roiW = task.roiCanvasRect.width();
+                    const int roiH = task.roiCanvasRect.height();
+                    const int roiStride = roiW * 4;
+                    const std::size_t roiBytes = static_cast<std::size_t>(roiW) * static_cast<std::size_t>(roiH) * 4U;
+
+                    std::vector<std::uint8_t> aiBuf(roiBytes, 0);
+                    for (int y = 0; y < roiH; ++y) {
+                        std::memcpy(
+                            aiBuf.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(roiStride),
+                            premul.constScanLine(y),
+                            static_cast<std::size_t>(roiStride));
+                    }
+
+                    if (!cancelled()) {
+                        algo::alignAiRestoredRoi(
+                            task.origRoiRgba8Premul.data(),
+                            aiBuf.data(),
+                            task.maskAlpha8.data(),
+                            roiW,
+                            roiH,
+                            aiBuf.data());
+                    }
+
+                    std::vector<std::uint8_t> dstOutBuf(roiBytes, 0);
+                    const int effFeather = std::clamp(task.effectiveFeatherPx, 0, 32);
+                    const bool changed = !cancelled() && algo::blendAiRestoredRoi(
+                        task.origRoiRgba8Premul.data(),
+                        task.dstBaseRgba8Premul.data(),
+                        aiBuf.data(),
+                        task.maskAlpha8.data(),
+                        roiW,
+                        roiH,
+                        opacity01,
+                        effFeather,
+                        seamlessColorMatch,
+                        dstOutBuf.data());
+
+                    if (!changed) {
+                        post.errorMsg = QStringLiteral("融合 AI 修复结果失败（未产生有效修改像素）");
+                    } else if (!cancelled()) {
+                        const QRect dirtyCanvas = task.clusterBoundsCanvas
+                            .adjusted(-effFeather - 2, -effFeather - 2, effFeather + 2, effFeather + 2)
+                            .intersected(task.roiCanvasRect);
+                        if (dirtyCanvas.isEmpty()) {
+                            post.errorMsg = QStringLiteral("融合区域边界为空");
+                        } else {
+                            const int dw = dirtyCanvas.width();
+                            const int dh = dirtyCanvas.height();
+                            const int dStride = dw * 4;
+                            const int subX = dirtyCanvas.left() - task.roiCanvasRect.left();
+                            const int subY = dirtyCanvas.top() - task.roiCanvasRect.top();
+                            post.patch.dirtyCanvasRect = dirtyCanvas;
+                            post.patch.strideBytes = dStride;
+                            post.patch.pixelsRgba8Premul.resize(
+                                static_cast<std::size_t>(dw) * static_cast<std::size_t>(dh) * 4U);
+                            for (int y = 0; y < dh; ++y) {
+                                const std::uint8_t* srcRow = dstOutBuf.data()
+                                    + (static_cast<std::size_t>(subY + y) * static_cast<std::size_t>(roiW)
+                                       + static_cast<std::size_t>(subX)) * 4U;
+                                std::memcpy(
+                                    post.patch.pixelsRgba8Premul.data()
+                                        + static_cast<std::size_t>(y) * static_cast<std::size_t>(dStride),
+                                    srcRow,
+                                    static_cast<std::size_t>(dStride));
+                            }
+                            post.ok = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!self) {
+            return;
+        }
+        QMetaObject::invokeMethod(
+            self,
+            [self, jobToken, cancelFlag, post = std::move(post)]() mutable {
+                if (!self) {
+                    return;
+                }
+                if (jobToken != self->m_aiJobToken || !self->m_pendingAiJob.active
+                    || !cancelFlag || cancelFlag->load(std::memory_order_acquire)) {
+                    return;
+                }
+                self->m_aiWorkerBusy = false;
+                auto* tool = dynamic_cast<editor::AiRestoreTool*>(
+                    self->m_toolManager->tool(editor::ToolId::AiAutoRestore));
+
+                if (!post.ok) {
+                    const QString err = post.errorMsg.isEmpty()
+                        ? QStringLiteral("后台融合 AI 修复结果失败")
+                        : post.errorMsg;
+                    self->onCancelAiRestore();
+                    if (tool) tool->setStatusHint(err);
+                    if (self->m_inspector) self->m_inspector->setAiStatusMessage(err, true);
+                    return;
+                }
+
+                self->m_pendingAiJob.completedPatches.push_back(std::move(post.patch));
+                ++self->m_pendingAiJob.currentClusterIdx;
+
+                if (self->m_pendingAiJob.currentClusterIdx < self->m_pendingAiJob.clusters.size()) {
+                    self->startCurrentAiClusterPrep();
+                } else {
+                    self->finishAiRestoreBatch();
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void PaintingRestoreWorkspace::finishAiRestoreBatch()
+{
+    const PendingAiJob job = std::move(m_pendingAiJob);
+    m_pendingAiJob = PendingAiJob{};
+    m_aiWorkerBusy = false;
 
     auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
     if (aiTool) {
@@ -2511,67 +3236,20 @@ void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& r
         m_inspector->setAiBusyState(false);
     }
 
-    if (!result.ok) {
-        const QString err = result.errorMessage.isEmpty()
-            ? QStringLiteral("AI 修复请求失败")
-            : result.errorMessage;
-        if (aiTool) {
-            aiTool->setStatusHint(err);
-        }
-        if (m_inspector) {
-            m_inspector->setAiStatusMessage(err, true);
-        }
+    if (!job.active || !m_document || m_document->canvasSize() != job.canvasSize || job.completedPatches.empty()) {
         return;
     }
 
-    if (!job.active || !job.maskSnapshot || !m_document || m_document->canvasSize() != job.canvasSize) {
-        return;
-    }
+    const QString layerTitle = (job.clusters.size() > 1U)
+        ? QStringLiteral("AI 修复 (%1 · %2处分块)").arg(job.modelName).arg(job.clusters.size())
+        : QStringLiteral("AI 修复 (%1)").arg(job.modelName);
 
-    QImage restoredImg = QImage::fromData(result.restoredImagePng);
-    if (restoredImg.isNull()) {
-        const QString err = QStringLiteral("无法解码 AI 返回的修复结果图像");
-        if (aiTool) {
-            aiTool->setStatusHint(err);
-        }
-        if (m_inspector) {
-            m_inspector->setAiStatusMessage(err, true);
-        }
-        return;
-    }
-
-    if (!job.debugDumpDir.isEmpty()) {
-        restoredImg.save(QDir(job.debugDumpDir).filePath(QStringLiteral("05_seedream_raw.png")), "PNG");
-    }
-
-    // 使用 OpenCV Area(缩小) / Lanczos4(放大) 还原至画布 ROI 原生分辨率（若已 1:1 则零缩放）
-    const QImage premul = resizeImageHighQuality(restoredImg, job.roiCanvasRect.size());
-    if (premul.isNull()) {
-        const QString err = QStringLiteral("重采样 AI 修复结果图像失败");
-        if (aiTool) {
-            aiTool->setStatusHint(err);
-        }
-        if (m_inspector) {
-            m_inspector->setAiStatusMessage(err, true);
-        }
-        return;
-    }
-
-    if (!job.debugDumpDir.isEmpty()) {
-        premul.save(QDir(job.debugDumpDir).filePath(QStringLiteral("06_resized_to_roi.png")), "PNG");
-    }
-
-    const bool applied = m_document->applyAiRestoredPatch(
-        job.roiCanvasRect,
-        premul.constBits(),
-        premul.bytesPerLine(),
-        *job.maskSnapshot,
-        job.maskBoundsCanvas,
+    QUuid createdLayerId;
+    const bool applied = m_document->applyPrecomputedAiPatches(
+        job.completedPatches,
         job.outputToNewLayer,
-        job.opacity01,
-        job.featherRadiusPx,
-        job.seamlessColorMatch,
-        QStringLiteral("AI 修复 (%1)").arg(job.modelName));
+        layerTitle,
+        &createdLayerId);
 
     if (!applied) {
         const QString err = QStringLiteral("融合 AI 修复结果失败（目标图层可能已锁定）");
@@ -2585,32 +3263,49 @@ void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& r
     }
 
     if (!job.debugDumpDir.isEmpty()) {
-        const doc::CompositeBuffer afterComp = m_document->projection()->compositeSampleRegion(
-            *m_document,
-            doc::SampleScope::AllLayers,
-            m_document->activeGroupId(),
-            m_document->activeLayerId(),
-            job.roiCanvasRect);
-        if (!afterComp.isEmpty()) {
-            const QImage afterImg(
-                afterComp.pixels.data(),
-                afterComp.width(),
-                afterComp.height(),
-                afterComp.bytesPerLine(),
-                QImage::Format_RGBA8888_Premultiplied);
-            afterImg.save(QDir(job.debugDumpDir).filePath(QStringLiteral("07_final_blended_roi.png")), "PNG");
+        for (std::size_t i = 0; i < job.completedPatches.size(); ++i) {
+            const QRect r = job.completedPatches[i].dirtyCanvasRect;
+            const doc::CompositeBuffer afterComp = m_document->projection()->compositeSampleRegion(
+                *m_document,
+                doc::SampleScope::AllLayers,
+                m_document->activeGroupId(),
+                m_document->activeLayerId(),
+                r);
+            if (!afterComp.isEmpty()) {
+                const QImage afterImg(
+                    afterComp.pixels.data(),
+                    afterComp.width(),
+                    afterComp.height(),
+                    afterComp.bytesPerLine(),
+                    QImage::Format_RGBA8888_Premultiplied);
+                const QString fname = (job.completedPatches.size() > 1U)
+                    ? QStringLiteral("c%1_07_final_blended_roi.png").arg(i + 1U)
+                    : QStringLiteral("07_final_blended_roi.png");
+                afterImg.save(QDir(job.debugDumpDir).filePath(fname), "PNG");
+            }
         }
     }
 
-    // 融合成功后自动清空红色涂抹预览蒙版，立即可见无缝修复效果
+    // 绑定新建 AI 修复层，立即启用「按住对比原图 (\)」与「局部擦回原画」精修闭环
+    if (job.outputToNewLayer && !createdLayerId.isNull()) {
+        m_lastAiResultLayerId = createdLayerId;
+        if (aiTool) {
+            aiTool->setResultLayerId(createdLayerId);
+        }
+    }
+
+    // 融合成功后暂存本次框选/涂抹并隐藏预览，既可立即查看完整效果，又支持一键「恢复上次」微调重试
     if (aiTool) {
-        aiTool->clearMask();
+        aiTool->stashMaskAndHide();
     }
     if (m_inspector) {
+        const QString clusterNote = (job.clusters.size() > 1U)
+            ? QStringLiteral("（共 %1 处连通域自动分块）").arg(job.clusters.size())
+            : QString();
         m_inspector->setAiStatusMessage(
             job.outputToNewLayer
-                ? QStringLiteral("AI 修复完成：已无缝融合到新建图层")
-                : QStringLiteral("AI 修复完成：已无缝融合到当前图层"),
+                ? QStringLiteral("AI 修复完成%1：已融合到新建顶层图层（按住 \\ 对比原图，可点「擦回原画」微调）").arg(clusterNote)
+                : QStringLiteral("AI 修复完成%1：已无缝融合到当前图层（可点「恢复上次」微调重试）").arg(clusterNote),
             false);
     }
 }

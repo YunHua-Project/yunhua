@@ -23,7 +23,7 @@ bool isLocalHostUrl(const QUrl& url)
         || host == QStringLiteral("::1");
 }
 
-bool shouldDisableArkThinking(const QUrl& url, const QString& modelName)
+bool isArkDoubaoSeedModel(const QUrl& url, const QString& modelName)
 {
     const QString hostLower = url.host().trimmed().toLower();
     const QString modelLower = modelName.trimmed().toLower();
@@ -124,21 +124,74 @@ QString OnlineApiRestorePromptProvider::defaultSystemPrompt()
         "- 输出为连贯的一段话，字数控制在 120~200 字之间。");
 }
 
-QString OnlineApiRestorePromptProvider::localInpaintSystemPrompt()
+QString OnlineApiRestorePromptProvider::localInpaintSystemPrompt(
+    RestoreIntent intent,
+    bool singleImageEditTarget,
+    bool hasContextImage)
 {
+    QString intentRule;
+    switch (intent) {
+    case RestoreIntent::RemoveBlemish:
+        intentRule = QStringLiteral(
+            "修复重点（去污除斑）：专注彻底清除目标区域内的污渍、霉斑、水渍、墨污、虫蛀洞或剥落白斑，"
+            "以紧邻区域的宣纸纤维或绢本经纬织纹、矿物颜料颗粒与年代包浆底色自然还原底层画面，切勿在空白底纸上增添多余线条或景物。");
+        break;
+    case RestoreIntent::RemoveCrease:
+        intentRule = QStringLiteral(
+            "修复重点（去折痕/裂纹）：专注消除目标区域内的折痕、龟裂、裂口发白与装裱接缝，"
+            "将断裂的墨线、设色与底纸纹理沿原有走势自然接续平整，完整保留原有笔触粗细与年代旧感。");
+        break;
+    case RestoreIntent::ReconstructDetail:
+        intentRule = QStringLiteral(
+            "修复重点（残缺补全）：充分结合周围完好构图、笔法走向、设色风格与同类对称元素，"
+            "准确推理并自然补全目标区域内残缺的主体轮廓、墨线、设色纹饰或书法笔画，保持笔锋力度、墨色浓淡与原画时代风格高度一致。");
+        break;
+    case RestoreIntent::Auto:
+    default:
+        intentRule = QStringLiteral(
+            "修复重点（智能判断）：先判断目标区域究竟是空白底纸/绢面瑕疵还是压在主体墨线与景物上的破损；"
+            "若属底纸污渍、虫蛀或折痕，仅清除瑕疵并还原周围自然纸绢肌理；若压在人物、山水、花鸟、器物纹饰或书法笔画上，则顺应周边走势自然补全缺失结构与设色。");
+        break;
+    }
+
+    if (singleImageEditTarget) {
+        const QString imageRoleDesc = hasContextImage
+            ? QStringLiteral(
+                  "你将看到三张图片：图1是包含破损部位的中景上下文图（蓝框标出局部区域在画作中的位置，供你理解整体题材、媒材与主体结构）；"
+                  "图2是干净的局部原画（下游图像编辑模型将只看到这一张干净局部图）；"
+                  "图3在图2上用亮色高亮与细轮廓标出了用户唯一希望修复的目标范围（仅供你定位参考，下游图像编辑模型不会看到图3）。")
+            : QStringLiteral(
+                  "你将看到两张同构图图片：图1是干净的局部原画（下游图像编辑模型将只看到这一张干净局部图）；"
+                  "图2在图1上用亮色高亮与细轮廓标出了用户唯一希望修复的目标范围（仅供你定位参考，下游图像编辑模型不会看到图2）。");
+
+        return QStringLiteral(
+                   "你是中国古书画与文物局部修复提示词专家。%1\n"
+                   "你的任务是精准观察被标出的目标区域及其周边画作特征，输出一段可直接交给单图图像编辑模型执行的中文局部修复指令。\n"
+                   "\n"
+                   "请严格遵守以下4条规范：\n"
+                   "1. 空间与对象自包含描述：因为下游编辑模型只能看到干净局部原画，指令中严禁出现“图1”“图2”“图3”“高亮标记”“彩色涂抹”“框内”等引用词，必须用清晰的空间方位与具体视觉特征指明要修复的对象（例如“画面中央偏右处的褐色水渍与纸面破洞”“画面中部衣袖折痕处的发白剥落”）。\n"
+                   "2. %2\n"
+                   "3. 保持真实纸绢肌理与其余画面稳定：明确要求修复处自然延续周边原有的宣纸纤维或绢本经纬织纹、矿物颜料颗粒、褪色包浆与墨线笔锋，画面其余所有完好区域、构图比例与色调严格保持原样不变。\n"
+                   "4. 使用正面具象编辑语言：多写修复后应呈现的具体画面效果，禁止使用“全局磨皮”“去雾提清”“锐化全图”“整体提亮调色”等破坏原画微纹理的全局修图词。\n"
+                   "\n"
+                   "输出规范：\n"
+                   "- 只输出最终的中文修复指令正文，不包含分析过程、客套话、编号标题或 Markdown 符号。\n"
+                   "- 输出为连贯精炼的一段话，字数控制在 80~160 字之间。")
+            .arg(imageRoleDesc, intentRule);
+    }
+
     return QStringLiteral(
-        "你是中国古书画与文物局部精修提示词专家。你将看到两张同构图图片：图1是干净的局部原画，图2中半透明洋红色涂抹并加细轮廓线标记的区域是用户唯一要求修复的破损部位。\n"
-        "你的任务是仔细对比图1与图2，结合标记区域紧邻的完好主体结构（如相邻手指与指甲、人物五官、衣纹走势、山水笔法、器物纹饰及墨线粗细）和原画真实媒介质感（绢本经纬织纹、宣纸纤维、矿物颜料颗粒与年代旧感），输出一段可直接交给双图图像编辑模型执行的中文局部修补指令。\n"
-        "\n"
-        "请严格遵守以下4条规则：\n"
-        "1. 精准锁定范围：开头必须明确写“以图1为原图基准，仅对图2红色涂抹标记对应的局部破损区域进行精准修复，图1其余所有未标记区域必须严格保持像素级完全一致，严禁偏移构图或改动任何完好画面”。\n"
-        "2. 优先重建缺失结构：仔细辨认红色标记覆盖处原本属于什么主体部位；若标记压在破损或被剥落白斑遮挡的手指、指甲、五官、衣褶、墨线或纹饰上，必须明确指示顺应两侧原有墨线走势并参照相邻同类部位形态精准补全完整轮廓与设色，严禁把残缺主体简单抹平为背景底色。\n"
-        "3. 严苛复刻原画高频肌理：明确要求修复区完全继承图1紧邻区域的绢本经纬织纹或宣纸纤维、矿物颜料颗粒、褪色旧感、墨线笔锋粗细与自然明暗过渡，做到新旧完全融合。\n"
-        "4. 严禁全局修图干扰词：绝对禁止出现“清除噪点”“平滑填充”“磨皮”“去雾提清”“锐化全图”“校正整体色温”“提升整体对比度”等会抹平原画微纹理或导致贴回色差接缝的指令。\n"
-        "\n"
-        "输出规范：\n"
-        "- 只输出最终的中文修复指令正文，严禁包含分析过程、客套话、编号标题或 Markdown 符号。\n"
-        "- 全部使用具象的绘画修复与视觉编辑动词，输出为连贯的一段话，字数控制在 120~220 字之间。");
+               "你是中国古书画与文物局部精修提示词专家。你将看到两张同构图图片：图1是干净的局部原画，图2用高对比亮色高亮与细轮廓标出了用户唯一要求修复的目标区域。\n"
+               "请结合周边完好结构与原画真实纸绢肌理，输出一段可直接交给双图图像编辑模型执行的中文局部修补指令。\n"
+               "\n"
+               "请严格遵守以下规则：\n"
+               "1. 精准锁定范围：开头明确写“以图1为原图基准，仅对图2亮色标记对应的局部破损区域进行精准修复，图1其余所有未标记区域保持原样不变”。\n"
+               "2. %1\n"
+               "3. 复刻原画肌理：修复处自然延续紧邻区域的宣纸纤维或绢本经纬织纹、矿物颜料颗粒与年代旧感，不得在输出中残留任何标记颜色，也不得做全局磨皮、去雾或整体调色。\n"
+               "\n"
+               "输出规范：\n"
+               "- 只输出最终的中文修复指令正文，不包含分析过程、编号标题或 Markdown 符号，控制在 100~180 字之间。")
+        .arg(intentRule);
 }
 
 QString OnlineApiRestorePromptProvider::sanitizeGeneratedPrompt(const QString& rawText)
@@ -239,22 +292,40 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
         : request.mimeType.trimmed();
 
     const bool isLocalInpaint = (request.scene == RestorePromptScene::LocalInpaint);
+    const bool hasContextImage = isLocalInpaint && !request.contextImageBytes.isEmpty();
+    const bool singleImageTarget = isLocalInpaint && request.singleImageEditTarget;
     const QString dataUri = QStringLiteral("data:%1;base64,%2")
                                 .arg(mime, QString::fromLatin1(request.imageBytes.toBase64()));
 
     QString userPrompt;
     if (isLocalInpaint) {
-        userPrompt = QStringLiteral(
-            "请仔细对比图1（干净的局部原画）与图2（半透明洋红色涂抹与细轮廓线标记了唯一需要修复的破损区域），"
-            "结合图1周边完好结构与原画纸绢肌理，直接输出一段可交给双图图像编辑模型执行的中文局部修补指令正文。");
+        if (singleImageTarget) {
+            if (hasContextImage) {
+                userPrompt = QStringLiteral(
+                    "请结合图1（中景上下文视野，蓝框标出局部放大区所在位置）、图2（干净的局部原画，即下游编辑模型唯一看到的输入图）"
+                    "与图3（亮色高亮标出唯一待修复的目标区域），直接输出一段适用于单图图像编辑模型的中文局部修复指令正文。");
+            } else {
+                userPrompt = QStringLiteral(
+                    "请仔细对比图1（干净的局部原画，即下游编辑模型唯一看到的输入图）与图2（亮色高亮标出唯一待修复的目标区域），"
+                    "结合周边完好结构与原画纸绢肌理，直接输出一段适用于单图图像编辑模型的中文局部修复指令正文。");
+            }
+        } else {
+            userPrompt = QStringLiteral(
+                "请仔细对比图1（干净的局部原画）与图2（亮色高亮与细轮廓标出唯一需要修复的破损区域），"
+                "结合图1周边完好结构与原画纸绢肌理，直接输出一段可交给双图图像编辑模型执行的中文局部修补指令正文。");
+        }
         if (request.normalizedMaskBox1000.isValid() && !request.normalizedMaskBox1000.isEmpty()) {
             const QRect nb = request.normalizedMaskBox1000;
             userPrompt += QStringLiteral(
-                              "\n定位参考（0~1000 归一化坐标）：涂抹区域包围盒约为 [%1, %2, %3, %4]（左、上、右、下）。")
+                              "\n目标定位参考（局部图 0~1000 归一化坐标）：[%1, %2, %3, %4]（左、上、右、下）。")
                               .arg(nb.left())
                               .arg(nb.top())
                               .arg(nb.right())
                               .arg(nb.bottom());
+        }
+        if (!request.userGuidance.trimmed().isEmpty()) {
+            userPrompt += QStringLiteral("\n用户补充意图：「%1」，请结合画面实际情况将其自然融入修复指令。")
+                              .arg(request.userGuidance.trimmed());
         }
     } else {
         userPrompt = QStringLiteral(
@@ -267,9 +338,25 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
 
     QJsonObject sysMsg;
     sysMsg[QStringLiteral("role")] = QStringLiteral("system");
-    sysMsg[QStringLiteral("content")] = isLocalInpaint ? localInpaintSystemPrompt() : defaultSystemPrompt();
+    sysMsg[QStringLiteral("content")] = isLocalInpaint
+        ? localInpaintSystemPrompt(request.intent, singleImageTarget, hasContextImage)
+        : defaultSystemPrompt();
 
     QJsonArray userContent;
+    if (hasContextImage) {
+        const QString ctxMime = request.contextMimeType.trimmed().isEmpty()
+            ? QStringLiteral("image/jpeg")
+            : request.contextMimeType.trimmed();
+        const QString ctxDataUri = QStringLiteral("data:%1;base64,%2")
+                                       .arg(ctxMime, QString::fromLatin1(request.contextImageBytes.toBase64()));
+        QJsonObject ctxUrlObj;
+        ctxUrlObj[QStringLiteral("url")] = ctxDataUri;
+        QJsonObject ctxPart;
+        ctxPart[QStringLiteral("type")] = QStringLiteral("image_url");
+        ctxPart[QStringLiteral("image_url")] = ctxUrlObj;
+        userContent.append(ctxPart);
+    }
+
     {
         QJsonObject imgUrlObj;
         imgUrlObj[QStringLiteral("url")] = dataUri;
@@ -304,16 +391,24 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
     userMsg[QStringLiteral("role")] = QStringLiteral("user");
     userMsg[QStringLiteral("content")] = userContent;
 
+    const bool useArkSeed = isArkDoubaoSeedModel(url, modelName);
+    const bool enableSeedReasoning = useArkSeed && isLocalInpaint && request.enableReasoning;
+
     QJsonObject body;
     body[QStringLiteral("model")] = modelName;
     body[QStringLiteral("messages")] = QJsonArray{sysMsg, userMsg};
     body[QStringLiteral("temperature")] = 0.2;
-    body[QStringLiteral("max_tokens")] = 512;
+    body[QStringLiteral("max_tokens")] = enableSeedReasoning ? 1536 : 512;
 
-    if (shouldDisableArkThinking(url, modelName)) {
+    if (useArkSeed) {
         QJsonObject thinkingObj;
-        thinkingObj[QStringLiteral("type")] = QStringLiteral("disabled");
+        thinkingObj[QStringLiteral("type")] = enableSeedReasoning
+            ? QStringLiteral("enabled")
+            : QStringLiteral("disabled");
         body[QStringLiteral("thinking")] = thinkingObj;
+        if (enableSeedReasoning) {
+            body[QStringLiteral("reasoning_effort")] = QStringLiteral("low");
+        }
     }
 
     QNetworkRequest netReq(url);

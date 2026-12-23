@@ -95,6 +95,13 @@ struct RestoredProjectState {
     std::shared_ptr<const void> storageIndex;
 };
 
+// 后台工作线程已完成配准与无缝融合的紧致补丁载荷（用于零阻塞提交单块或多连通域批量 AI 修复结果）
+struct PrecomputedAiPatch {
+    QRect dirtyCanvasRect;
+    std::vector<std::uint8_t> pixelsRgba8Premul; // dirtyCanvasRect.width() * dirtyCanvasRect.height() * 4
+    int strideBytes = 0;
+};
+
 // 笔刷 / 仿制图章 / 修复画笔通用实时绘画会话（O(1) COW 快照，支持 PS 笔触级不透明度与原子撤销）
 struct PaintStrokeSession {
     QUuid groupId;
@@ -207,9 +214,10 @@ public:
     void cancelFreeTransformSession(const FreeTransformSession& session);
     bool commitFreeTransformSession(const FreeTransformSession& session, const algo::Quad2D& dstQuad);
 
-    // === Photoshop 笔刷 / 仿制图章非破坏性 COW 笔触会话接口 ===
+    // === Photoshop 笔刷 / 仿制图章 / AI 局部擦回非破坏性 COW 笔触会话接口 ===
     bool canPaintOnActiveLayer() const;
     std::optional<PaintStrokeSession> beginPaintStroke();
+    std::optional<PaintStrokeSession> beginPaintStrokeForLayer(const QUuid& layerId);
     bool applyCloneDab(
         PaintStrokeSession& session,
         const QPointF& dstCenterCanvas,
@@ -219,8 +227,16 @@ public:
         float opacity01,
         algo::BlendMode blendMode,
         SampleScope sampleScope);
+    bool applyEraseDab(
+        PaintStrokeSession& session,
+        const QPointF& dstCenterCanvas,
+        const algo::RadialBrushMask& brushMask,
+        float opacity01);
     bool commitPaintStroke(PaintStrokeSession& session, const QString& label = QStringLiteral("仿制图章"));
     void cancelPaintStroke(PaintStrokeSession& session);
+
+    // 零撤销栈污染的临时图层可见性预览（用于 AI 修复「按住对比原图」）
+    bool previewNodeVisible(const QUuid& nodeId, bool visible);
 
     // === Photoshop 污点修复画笔 (J) ROI 局部原子修复接口（支持对所有图层取样与单步撤销） ===
     bool applySpotHealingMask(
@@ -243,6 +259,13 @@ public:
         int featherRadiusPx,
         bool seamlessColorMatch,
         const QString& newLayerName = QStringLiteral("AI 自动修复"));
+
+    // 批量提交后台线程已完成配准与融合的一个或多个 AI 修复补丁（多连通域分块合并入单层、单步撤销）
+    bool applyPrecomputedAiPatches(
+        const std::vector<PrecomputedAiPatch>& patches,
+        bool outputToNewLayer,
+        const QString& newLayerName = QStringLiteral("AI 自动修复"),
+        QUuid* outCreatedLayerId = nullptr);
 
     // === 24 色卡自动校色：非破坏性实时 3D LUT 预览、文档级检测/拟合与原子烘焙入栈 ===
     const AutoColorPreviewState& autoColorPreview() const noexcept { return m_autoColorPreview; }

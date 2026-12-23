@@ -54,6 +54,7 @@
 #include <QListWidget>
 #include <QMenuBar>
 #include <QPainter>
+#include <QPlainTextEdit>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -1106,8 +1107,7 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     }
 
     const QString mockVlPrompt = QStringLiteral(
-        "以图1为原图基准，仅对图2红色涂抹标记对应的局部破损区域进行精准修复，图1其余所有未标记区域必须严格保持像素级完全一致。"
-        "彻底补全红色标记区域内被深黑色污点遮挡的暖黄色古画绢面底色，完全延续图1紧邻区域的绢本经纬织纹、矿物颜料颗粒与年代旧感，做到新旧无痕自然衔接。");
+        "彻底清除画面中央的深黑色污点，自然还原被遮挡的暖黄色古画绢面底色，延续周边绢本经纬织纹、矿物颜料颗粒与年代包浆旧感，画面其余所有完好区域严格保持原样不变。");
 
     int vlCount = 0;
     QString capturedVlAuth;
@@ -1276,6 +1276,20 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     QCOMPARE(largeCanvasBigRoi.width() % 16, 0);
     QCOMPARE(largeCanvasBigRoi.height() % 16, 0);
 
+    // 校验 1GB 超大图与超长手卷中景上下文窗口：长卷 (60000x4000) 必须被钳制在 <= 2.5:1 避免压扁成细条
+    const QRect smallCanvasCtx = yh::editor::AiRestoreTool::computeMediumContextRoi(
+        QRect(0, 0, 200, 160), QSize(200, 160));
+    QVERIFY(smallCanvasCtx.isEmpty());
+
+    const QRect scrollRoi(30000, 1500, 1024, 1024);
+    const QRect scrollCtx = yh::editor::AiRestoreTool::computeMediumContextRoi(scrollRoi, QSize(60000, 4000));
+    QVERIFY(!scrollCtx.isEmpty());
+    QVERIFY(scrollCtx.contains(scrollRoi));
+    const double scrollAspect = static_cast<double>(scrollCtx.width()) / static_cast<double>(scrollCtx.height());
+    QVERIFY2(scrollAspect <= 2.55 && scrollAspect >= (1.0 / 2.55),
+             qPrintable(QStringLiteral("Unexpected scroll context aspect: %1 (%2x%3)")
+                            .arg(scrollAspect).arg(scrollCtx.width()).arg(scrollCtx.height())));
+
     // 将 VL 提示词与 Seedream 5.5 提供者均指向本地 Mock 火山方舟服务（不污染用户注册表设置）
     painting->aiPromptProvider()->setConfig(yh::ai::AiRestorePromptConfig{
         QStringLiteral("http://127.0.0.1:%1/api/v3/chat/completions").arg(port),
@@ -1313,7 +1327,7 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     const auto baseLayer = doc->activeLayer();
     const auto* baseRaster = static_cast<const yh::doc::RasterLayer*>(baseLayer.get());
 
-    // 1. 点击「AI 自动修复」工具按钮并校验属性面板布局与控件
+    // 1. 点击「AI 自动修复」工具按钮并校验重构后的第一阶段属性面板布局与默认框选模式
     auto* aiBtn = painting->findChild<QPushButton*>(QStringLiteral("aiRestoreToolButton"));
     QVERIFY(aiBtn != nullptr);
     QTest::mouseClick(aiBtn, Qt::LeftButton);
@@ -1321,18 +1335,28 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
 
     auto* aiTool = dynamic_cast<yh::editor::AiRestoreTool*>(painting->toolManager()->activeTool());
     QVERIFY(aiTool != nullptr);
+    QCOMPARE(aiTool->selectionMode(), yh::editor::AiRestoreSelectionMode::Box);
 
+    auto* boxModeBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiBoxModeButton"));
+    auto* paintModeBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiPaintModeButton"));
     auto* brushSlider = inspector->findChild<QSlider*>(QStringLiteral("aiBrushSizeSlider"));
+    auto* intentCombo = inspector->findChild<QComboBox*>(QStringLiteral("aiIntentCombo"));
+    auto* analyzeBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiAnalyzePromptButton"));
+    auto* restoreLastBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiRestoreLastMaskButton"));
+    auto* compareBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiCompareOriginalButton"));
+    auto* eraseResultBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiEraseResultButton"));
     auto* outputCombo = inspector->findChild<QComboBox*>(QStringLiteral("aiOutputModeCombo"));
     auto* runBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiRunRestoreButton"));
-    auto* promptEdit = inspector->findChild<QLineEdit*>(QStringLiteral("aiPromptEdit"));
+    auto* promptEdit = inspector->findChild<QPlainTextEdit*>(QStringLiteral("aiPromptEdit"));
+    auto* featherSlider = inspector->findChild<QSlider*>(QStringLiteral("aiFeatherSlider"));
+    auto* opacitySlider = inspector->findChild<QSlider*>(QStringLiteral("aiOpacitySlider"));
     auto* scrollArea = inspector->findChild<QScrollArea*>(QStringLiteral("inspectorScrollArea"));
-    QVERIFY(brushSlider && outputCombo && runBtn && promptEdit && scrollArea);
-    QVERIFY(inspector->findChild<QComboBox*>(QStringLiteral("aiPresetCombo")) == nullptr); // 已移除场景预设
-    QVERIFY(inspector->findChild<QSlider*>(QStringLiteral("aiBrushHardnessSlider")) == nullptr);
-    QVERIFY(inspector->findChild<QSlider*>(QStringLiteral("aiFeatherSlider")) == nullptr);
-    QVERIFY(inspector->findChild<QSlider*>(QStringLiteral("aiOpacitySlider")) == nullptr);
-    QCOMPARE(aiTool->hardness(), 100);
+    QVERIFY(boxModeBtn && paintModeBtn && brushSlider && intentCombo && analyzeBtn && restoreLastBtn
+            && compareBtn && eraseResultBtn && outputCombo && runBtn && promptEdit && featherSlider && opacitySlider && scrollArea);
+    QVERIFY(boxModeBtn->isChecked());
+    QVERIFY(!restoreLastBtn->isEnabled());
+    QVERIFY(!compareBtn->isEnabled());
+    QVERIFY(!eraseResultBtn->isEnabled());
     QCOMPARE(aiTool->featherRadius(), 0);
     QCOMPARE(aiTool->opacity(), 100);
     QCoreApplication::processEvents();
@@ -1343,52 +1367,62 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
                             .arg(outputCombo->parentWidget()->width())
                             .arg(outputCombo->parentWidget()->minimumSizeHint().width())));
 
-    // 2. 提示词留空时：手动涂抹 (94, 80) -> (106, 80)，先调用 VL 模型生成提示词，再交给 Seedream 5.5 修复
-    brushSlider->setValue(30);
+    // 2. 默认框选模式：框选中心破损 [86..114, 66..94]，先点「AI 生成提示词」预览并回显，不触发 Seedream
+    intentCombo->setCurrentIndex(static_cast<int>(yh::ai::RestoreIntent::RemoveBlemish));
     promptEdit->clear();
     const yh::editor::ToolContext ctx = painting->toolManager()->context();
-    aiTool->onPointerPress(ctx, QPointF(94, 80), Qt::LeftButton, Qt::NoModifier);
-    aiTool->onPointerMove(ctx, QPointF(106, 80), Qt::LeftButton, Qt::NoModifier);
-    aiTool->onPointerRelease(ctx, QPointF(106, 80), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerPress(ctx, QPointF(86, 66), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerMove(ctx, QPointF(114, 94), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerRelease(ctx, QPointF(114, 94), Qt::LeftButton, Qt::NoModifier);
     QVERIFY(aiTool->hasMask());
+    QVERIFY(analyzeBtn->isEnabled());
 
-    runBtn->click();
-    QTRY_VERIFY_WITH_TIMEOUT(
-        !painting->aiPromptProvider()->isBusy()
-            && !painting->aiProvider()->isBusy()
-            && doc->activeGroup()->children().size() == 2,
-        5000);
-
-    // 严格核验阶段 1（书画局部精修 VL 双图提示词生成：图1干净原画 + 图2红色涂抹标记图 + 归一化坐标）
-    QCOMPARE(vlCount, 1);
+    analyzeBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(vlCount == 1 && !painting->isAiRestoreBusy(), 5000);
+    QCOMPARE(postCount, 0); // 仅分析生成提示词阶段不触发 Seedream
     QCOMPARE(capturedVlAuth, QStringLiteral("Bearer ark-test-painting-key"));
     QCOMPARE(capturedVlModel, QStringLiteral("doubao-seed-2-1-pro-260915"));
-    QCOMPARE(capturedVlSystem, yh::ai::OnlineApiRestorePromptProvider::localInpaintSystemPrompt());
-    QVERIFY(capturedVlSystem.contains(QStringLiteral("以图1为原图基准")));
-    QVERIFY(capturedVlSystem.contains(QStringLiteral("绝对禁止出现")));
-    QCOMPARE(capturedVlImageCount, 2);
-    QVERIFY(capturedVlUserText.contains(QStringLiteral("图1")));
-    QVERIFY(capturedVlUserText.contains(QStringLiteral("图2")));
-    QVERIFY(capturedVlUserText.contains(QStringLiteral("[")));
+    QCOMPARE(capturedVlSystem, yh::ai::OnlineApiRestorePromptProvider::localInpaintSystemPrompt(
+        yh::ai::RestoreIntent::RemoveBlemish, true, false));
+    QVERIFY(!capturedVlSystem.contains(QStringLiteral("手指与指甲")));
+    QVERIFY(capturedVlSystem.contains(QStringLiteral("去污除斑")));
+    QCOMPARE(capturedVlImageCount, 2); // 200x160 整图与 ROI 相同，不重复发送中景图；发送干净局部原图 + VL 专属高亮定位图
+    QCOMPARE(promptEdit->toPlainText().trimmed(), mockVlPrompt);
 
-    // 严格核验阶段 2（Seedream 5.5 双图局部图像编辑：image 为 [干净原图, 红色标记图]）
-    QCOMPARE(postCount, 1);
-    QCOMPARE(getCount, 1);
+    // 点击「执行 AI 修复」：复用回显提示词，向 Seedream 5.5 发送【单张纯净原图】（不再传双图洋红数组）
+    runBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        postCount == 1 && getCount == 1
+            && !painting->isAiRestoreBusy()
+            && doc->activeGroup()->children().size() == 2,
+        5000);
+    QCOMPARE(vlCount, 1);
     QCOMPARE(capturedAuth, QStringLiteral("Bearer ark-test-painting-key"));
     QCOMPARE(capturedPostJson.value(QStringLiteral("model")).toString(), QStringLiteral("doubao-seedream-5-5-261028"));
-    QCOMPARE(capturedPostJson.value(QStringLiteral("prompt")).toString(), mockVlPrompt);
-    const QJsonArray sentImages = capturedPostJson.value(QStringLiteral("image")).toArray();
-    QCOMPARE(sentImages.size(), 2);
-    QVERIFY(sentImages[0].toString().startsWith(QStringLiteral("data:image/png;base64,")));
-    QVERIFY(sentImages[1].toString().startsWith(QStringLiteral("data:image/png;base64,")));
-    QCOMPARE(capturedPostJson.value(QStringLiteral("size")).toString(), QStringLiteral("1152x912"));
+    QVERIFY(capturedPostJson.value(QStringLiteral("prompt")).toString().contains(mockVlPrompt));
+    QVERIFY2(capturedPostJson.value(QStringLiteral("image")).isString(),
+             "Seedream 5.5 should receive a single clean image data URI string (not a 2-image magenta overlay array)");
+    QVERIFY(capturedPostJson.value(QStringLiteral("image")).toString().startsWith(QStringLiteral("data:image/png;base64,")));
+    const QString sentSize = capturedPostJson.value(QStringLiteral("size")).toString();
+    const QStringList sizeParts = sentSize.split(QLatin1Char('x'));
+    QCOMPARE(sizeParts.size(), 2);
+    const int apiW = sizeParts[0].toInt();
+    const int apiH = sizeParts[1].toInt();
+    QCOMPARE(apiW % 16, 0);
+    QCOMPARE(apiH % 16, 0);
+    QVERIFY(static_cast<std::int64_t>(apiW) * apiH >= 921600LL);
+    QCOMPARE(sentSize, QStringLiteral("1120x928"));
     QCOMPARE(capturedPostJson.value(QStringLiteral("output_format")).toString(), QStringLiteral("png"));
     QCOMPARE(capturedPostJson.value(QStringLiteral("response_format")).toString(), QStringLiteral("url"));
     QCOMPARE(capturedPostJson.value(QStringLiteral("watermark")).toBool(true), false);
     QVERIFY(!capturedPostJson.contains(QStringLiteral("sequential_image_generation")));
 
-    // 校验修复结果已自动融合进新建图层，底图未受破坏，且涂抹红框自动清空
+    // 校验修复结果已自动融合进顶层新建图层，底图未受破坏，且「按住对比原图」「擦回原画」「恢复上次」均已启用
     QVERIFY(!aiTool->hasMask());
+    QVERIFY(aiTool->hasLastMask());
+    QVERIFY(restoreLastBtn->isEnabled());
+    QVERIFY(compareBtn->isEnabled());
+    QVERIFY(eraseResultBtn->isEnabled());
     const auto* aiLayer = static_cast<const yh::doc::RasterLayer*>(doc->activeLayer().get());
     QVERIFY(aiLayer->name().contains(QStringLiteral("doubao-seedream-5-5-261028")));
     std::uint8_t topPx[4] = {}, topOut[4] = {}, basePx[4] = {};
@@ -1400,14 +1434,46 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     QCOMPARE(topOut[3], static_cast<std::uint8_t>(0));
     QCOMPARE(basePx[0], static_cast<std::uint8_t>(20));
 
-    // 3. 撤销新图层后切换为「融合到当前图层」并填写自定义提示词：应跳过 VL 步骤直接调用 Seedream 5.5
+    // 验证「按住 \ 键对比原图」零历史污染隐藏与松开恢复
+    const auto histBeforeCmp = doc->history()->count();
+    QKeyEvent cmpPress(QEvent::KeyPress, Qt::Key_Backslash, Qt::NoModifier);
+    QVERIFY(aiTool->onKeyPress(ctx, &cmpPress));
+    QVERIFY(!aiLayer->isVisible());
+    QCOMPARE(doc->history()->count(), histBeforeCmp);
+    QKeyEvent cmpRelease(QEvent::KeyRelease, Qt::Key_Backslash, Qt::NoModifier);
+    QVERIFY(aiTool->onKeyRelease(ctx, &cmpRelease));
+    QVERIFY(aiLayer->isVisible());
+
+    // 验证「擦回原画」模式在新建 AI 修复层局部擦透并支持单步撤销
+    eraseResultBtn->click();
+    QCOMPARE(aiTool->selectionMode(), yh::editor::AiRestoreSelectionMode::EraseResult);
+    brushSlider->setValue(24);
+    aiTool->onPointerPress(ctx, QPointF(100, 80), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerRelease(ctx, QPointF(100, 80), Qt::LeftButton, Qt::NoModifier);
+    aiLayer->paintDeviceForRead()->readRect(QRect(100, 80, 1, 1), topPx, 4);
+    QCOMPARE(topPx[3], static_cast<std::uint8_t>(0));
+    doc->history()->undo(); // 撤销擦回原画，恢复 AI 层
+    aiLayer->paintDeviceForRead()->readRect(QRect(100, 80, 1, 1), topPx, 4);
+    QCOMPARE(topPx[3], static_cast<std::uint8_t>(255));
+
+    // 点击「恢复上次」可立即恢复刚才的框选区域
+    restoreLastBtn->click();
+    QVERIFY(aiTool->hasMask());
+    QCOMPARE(aiTool->selectionMode(), yh::editor::AiRestoreSelectionMode::Box);
+
+    // 3. 撤销新图层后切换为「涂抹模式」+「融合到当前图层」并填写自定义提示词：跳过 VL 直接单图修复
     doc->history()->undo();
     QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
+    QVERIFY(!compareBtn->isEnabled());
     doc->setActiveLayer(doc->activeGroupId(), baseLayer->id());
 
+    aiTool->clearMask();
+    paintModeBtn->click();
+    QCOMPARE(aiTool->selectionMode(), yh::editor::AiRestoreSelectionMode::Brush);
+    brushSlider->setValue(30);
     outputCombo->setCurrentIndex(1); // 融合到当前图层
     QVERIFY(!aiTool->outputToNewLayer());
-    promptEdit->setText(QStringLiteral("修复画面中的虫洞和折痕"));
+    promptEdit->setPlainText(QStringLiteral("修复画面中的虫洞和折痕"));
 
     aiTool->onPointerPress(ctx, QPointF(94, 80), Qt::LeftButton, Qt::NoModifier);
     aiTool->onPointerMove(ctx, QPointF(106, 80), Qt::LeftButton, Qt::NoModifier);
@@ -1418,14 +1484,13 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     QVERIFY(aiTool->onKeyPress(ctx, &enterEv));
 
     QTRY_VERIFY_WITH_TIMEOUT(
-        postCount == 2 && getCount == 2 && !painting->aiPromptProvider()->isBusy() && !painting->aiProvider()->isBusy(),
+        postCount == 2 && getCount == 2 && !painting->isAiRestoreBusy(),
         5000);
     QCOMPARE(vlCount, 1); // 手动填写提示词时跳过 VL 步骤
     const QString manualSentPrompt = capturedPostJson.value(QStringLiteral("prompt")).toString();
     QVERIFY(manualSentPrompt.contains(QStringLiteral("修复画面中的虫洞和折痕")));
-    QVERIFY(manualSentPrompt.contains(QStringLiteral("图1")));
-    QVERIFY(manualSentPrompt.contains(QStringLiteral("图2")));
-    QCOMPARE(capturedPostJson.value(QStringLiteral("image")).toArray().size(), 2);
+    QVERIFY(!manualSentPrompt.contains(QStringLiteral("图2红色涂抹")));
+    QVERIFY(capturedPostJson.value(QStringLiteral("image")).isString());
     QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
 
     baseRaster->paintDeviceForRead()->readRect(QRect(100, 80, 1, 1), basePx, 4);
@@ -1435,6 +1500,61 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     doc->history()->undo();
     baseRaster->paintDeviceForRead()->readRect(QRect(100, 80, 1, 1), basePx, 4);
     QCOMPARE(basePx[0], static_cast<std::uint8_t>(20));
+
+    // 4. 验证多处分散涂抹连通域自动分块队列：在 1400x400 画布左右两端分别涂抹，自动拆成 2 次请求并原子合入单个新建图层
+    constexpr int lw = 1400;
+    constexpr int lh = 400;
+    std::vector<std::uint8_t> widePixels(static_cast<std::size_t>(lw) * lh * 4U, 255);
+    for (int y = 0; y < lh; ++y) {
+        for (int x = 0; x < lw; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * lw + x) * 4U;
+            const bool spot1 = (x >= 100 && x < 124 && y >= 140 && y < 164);
+            const bool spot2 = (x >= 1260 && x < 1284 && y >= 220 && y < 244);
+            if (spot1 || spot2) {
+                widePixels[idx + 0] = 20;
+                widePixels[idx + 1] = 20;
+                widePixels[idx + 2] = 20;
+            } else {
+                widePixels[idx + 0] = 220;
+                widePixels[idx + 1] = 200;
+                widePixels[idx + 2] = 160;
+            }
+            widePixels[idx + 3] = 255;
+        }
+    }
+    doc->loadFromRasterPixels(QSize(lw, lh), QStringLiteral("宽幅长卷"), QString(), widePixels.data(), lw * 4);
+    outputCombo->setCurrentIndex(0); // 融合到新建图层
+    paintModeBtn->click();
+    brushSlider->setValue(32);
+    promptEdit->setPlainText(QStringLiteral("清除虫洞污点"));
+
+    const yh::editor::ToolContext wideCtx = painting->toolManager()->context();
+    aiTool->onPointerPress(wideCtx, QPointF(112, 152), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerRelease(wideCtx, QPointF(112, 152), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerPress(wideCtx, QPointF(1272, 232), Qt::LeftButton, Qt::NoModifier);
+    aiTool->onPointerRelease(wideCtx, QPointF(1272, 232), Qt::LeftButton, Qt::NoModifier);
+
+    runBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        postCount == 4 && getCount == 4 && !painting->isAiRestoreBusy()
+            && doc->activeGroup()->children().size() == 2,
+        8000);
+
+    // 2 处远端分块应合并写入单个新建顶层图层，且两处均被无痕修复
+    const auto* batchLayer = static_cast<const yh::doc::RasterLayer*>(doc->activeLayer().get());
+    QVERIFY(batchLayer->name().contains(QStringLiteral("2处分块")));
+    std::uint8_t s1Px[4] = {}, s2Px[4] = {}, midPx[4] = {};
+    batchLayer->paintDeviceForRead()->readRect(QRect(112, 152, 1, 1), s1Px, 4);
+    batchLayer->paintDeviceForRead()->readRect(QRect(1272, 232, 1, 1), s2Px, 4);
+    batchLayer->paintDeviceForRead()->readRect(QRect(700, 200, 1, 1), midPx, 4);
+    QCOMPARE(s1Px[3], static_cast<std::uint8_t>(255));
+    QCOMPARE(s2Px[3], static_cast<std::uint8_t>(255));
+    QCOMPARE(midPx[3], static_cast<std::uint8_t>(0)); // 中间未涂抹区域零修改
+    QVERIFY(s1Px[0] >= 205 && s2Px[0] >= 205);
+
+    // 单步撤销同时撤回两处分块的新建修复层
+    doc->history()->undo();
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
 }
 
 void TestAppWorkspaces::autoColorCalibrationToolUiWorkflow()

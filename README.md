@@ -47,3 +47,18 @@ ctest --preset ninja-debug --output-on-failure
 .\build\ninja-debug\yunhua.exe
 .\build\ninja-debug\yunhua.exe --workspace painting
 ```
+
+## Windows 打包与发布
+
+项目已内置完整的 Windows x64 Release 部署与打包链路（自动收集 Qt6 插件、`tls/qschannelbackend.dll`、vcpkg 第三方 DLL、MSVC CRT 与离线 ONNX `models/`）：
+
+```powershell
+# 一键构建 Release、整理发布目录、生成绿色便携包 (.zip) 与 Inno Setup 安装程序 (.exe)
+powershell -ExecutionPolicy Bypass -File scripts\package_windows.ps1
+```
+
+- **产物输出目录**：`out\package\`
+  - 独立发布目录：`out\package\stage\yunhua-<version>-win64\`
+  - 绿色便携包：`out\package\yunhua-<version>-win64-portable.zip`
+  - 单文件安装程序：`out\package\Yunhua-Setup-<version>-x64.exe`（需安装 Inno Setup 6：`winget install JRSoftware.InnoSetup`；未安装时脚本会自动跳过 `.exe` 并保留便携包，安装后可执行 `-SkipBuild -SkipZip` 秒出 `.exe`）
+- **自定义应用图标**：将 `.ico` 图标放入 `resources/icons/yunhua.ico` 后重新打包，构建系统与安装程序会自动嵌入。

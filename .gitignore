@@ -1,6 +1,7 @@
 # 构建与输出目录
 build/
 out/
+dist/
 CMakeUserPresets.json
 compile_commands.json
 

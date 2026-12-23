@@ -2373,9 +2373,6 @@ void AncientBookRestoreWorkspace::onOpenAiConfigDialog()
     auto populateSeedCombo = [](QComboBox* combo) {
         combo->setEditable(true);
         combo->addItem(QStringLiteral("doubao-seed-2-1-pro-260915"));
-        combo->addItem(QStringLiteral("doubao-seed-2-0-pro-260215"));
-        combo->addItem(QStringLiteral("doubao-seed-2-0-lite-260428"));
-        combo->addItem(QStringLiteral("doubao-seed-2-0-mini-260428"));
     };
 
     auto* calligModelCombo = new QComboBox(modelGroup);
@@ -2400,8 +2397,6 @@ void AncientBookRestoreWorkspace::onOpenAiConfigDialog()
     restoreModelCombo->setObjectName(QStringLiteral("bookAiSettingsRestoreModelCombo"));
     restoreModelCombo->setEditable(true);
     restoreModelCombo->addItem(QStringLiteral("doubao-seedream-5-5-261028"));
-    restoreModelCombo->addItem(QStringLiteral("doubao-seedream-5-5"));
-    restoreModelCombo->addItem(QStringLiteral("dola-seedream-5-5-261028"));
     restoreModelCombo->setCurrentText(current.bookRestoreModelName);
 
     auto* restoreEndpointEdit = new QLineEdit(current.bookRestoreApiEndpoint, modelGroup);

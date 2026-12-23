@@ -50,13 +50,27 @@ int main(int argc, char* argv[])
     parser.addOption(imageOpt);
     parser.addOption(projectOpt);
     parser.addOption(toolOpt);
+    parser.addPositionalArgument(
+        QStringLiteral("file"),
+        QStringLiteral("可选：启动时直接打开的工程 (.yhproj / .yhbook) 或图像文件"));
     parser.process(app);
 
     yh::app::AppShellWindow window;
 
-    const QString projectPath = parser.value(projectOpt).trimmed();
-    const QString imagePath = parser.value(imageOpt).trimmed();
+    QString projectPath = parser.value(projectOpt).trimmed();
+    QString imagePath = parser.value(imageOpt).trimmed();
     const QString target = parser.value(workspaceOpt).trimmed().toLower();
+
+    // 兼容 Windows 双击关联文件或拖拽文件至 yunhua.exe（以位置参数传入）
+    if (projectPath.isEmpty() && imagePath.isEmpty() && !parser.positionalArguments().isEmpty()) {
+        const QString posPath = parser.positionalArguments().first().trimmed();
+        const QString posExt = QFileInfo(posPath).suffix().toLower();
+        if (posExt == QStringLiteral("yhproj") || posExt == QStringLiteral("yhbook")) {
+            projectPath = posPath;
+        } else if (!posPath.isEmpty()) {
+            imagePath = posPath;
+        }
+    }
     if (!projectPath.isEmpty()) {
         if (QFileInfo(projectPath).suffix().compare(QStringLiteral("yhbook"), Qt::CaseInsensitive) == 0) {
             window.navigateTo(yh::core::WorkspaceId::AncientBookRestore);

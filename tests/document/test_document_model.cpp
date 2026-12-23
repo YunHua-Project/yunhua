@@ -1216,6 +1216,133 @@ void TestDocumentModel::aiRestoredPatchSeamlessFusionToNewLayerAndCurrentLayer()
         QVERIFY2(silkBgPx[0] >= 180 && silkBgPx[0] <= 232,
                  qPrintable(QStringLiteral("Expected clean silk background at x=112, got R=%1").arg(silkBgPx[0])));
     }
+
+    // 4. 验证洞内外跨界谐波融合 + 单向外羽化（模拟 Seedream 真实特征：洞外与原图完全一致、仅洞内整体偏亮偏红 +22/-2/+22）
+    //    同时校验：用户框选内部边缘保持 100% 替换不透出原黑污渍、且新建图层始终插在活动组最顶层不被上层遮挡。
+    {
+        constexpr int bw = 200;
+        constexpr int bh = 200;
+        std::vector<std::uint8_t> origBuf(static_cast<std::size_t>(bw) * bh * 4U, 255);
+        std::vector<std::uint8_t> aiInteriorDrift(static_cast<std::size_t>(bw) * bh * 4U, 255);
+        const QRect boxMask(70, 70, 60, 60);
+        for (int y = 0; y < bh; ++y) {
+            for (int x = 0; x < bw; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * bw + x) * 4U;
+                const bool inBox = boxMask.contains(x, y);
+                if (inBox) {
+                    // 原图框内为深黑污渍，AI 仅在框内生成偏亮偏粉的纸色 (237, 200, 177)
+                    origBuf[idx + 0] = 20;
+                    origBuf[idx + 1] = 20;
+                    origBuf[idx + 2] = 20;
+                    aiInteriorDrift[idx + 0] = 237;
+                    aiInteriorDrift[idx + 1] = 200;
+                    aiInteriorDrift[idx + 2] = 177;
+                } else {
+                    // 框外原图与 AI 返回图完全像素级一致 (215, 195, 155)
+                    origBuf[idx + 0] = 215;
+                    origBuf[idx + 1] = 195;
+                    origBuf[idx + 2] = 155;
+                    aiInteriorDrift[idx + 0] = 215;
+                    aiInteriorDrift[idx + 1] = 195;
+                    aiInteriorDrift[idx + 2] = 155;
+                }
+                origBuf[idx + 3] = 255;
+                aiInteriorDrift[idx + 3] = 255;
+            }
+        }
+
+        yh::doc::Document boxDoc;
+        boxDoc.loadFromRasterPixels(QSize(bw, bh), QStringLiteral("框选测试古画"), QString(), origBuf.data(), bw * 4);
+        const auto bottomLayer = boxDoc.activeLayer();
+        // 在底层上方额外放一个图层，并把活动层切回底层，验证新建 AI 图层仍插到组最顶层
+        boxDoc.addRasterLayerToActiveGroup(QStringLiteral("上方参考层"));
+        boxDoc.setActiveLayer(boxDoc.activeGroupId(), bottomLayer->id());
+
+        yh::core::PaintDevice boxMaskDev(yh::core::PixelFormat::Alpha8);
+        std::vector<std::uint8_t> solidMask(static_cast<std::size_t>(boxMask.width()) * boxMask.height(), 255);
+        boxMaskDev.writeRect(boxMask, solidMask.data(), boxMask.width());
+
+        QVERIFY(boxDoc.applyAiRestoredPatch(
+            QRect(0, 0, bw, bh),
+            aiInteriorDrift.data(),
+            bw * 4,
+            boxMaskDev,
+            boxMask,
+            true,
+            1.0f,
+            6,
+            true,
+            QStringLiteral("AI 框选修复顶层验证")));
+
+        // 新图层必须位于组最顶层 (index = 2)
+        QCOMPARE(boxDoc.activeGroup()->children().size(), static_cast<std::size_t>(3));
+        QCOMPARE(boxDoc.activeGroup()->children().back()->id(), boxDoc.activeLayerId());
+
+        const auto* topAiRaster = static_cast<const yh::doc::RasterLayer*>(boxDoc.activeLayer().get());
+        std::uint8_t centerPx[4] = {}, innerEdgePx[4] = {}, outerFeatherPx[4] = {};
+        topAiRaster->paintDeviceForRead()->readRect(QRect(100, 100, 1, 1), centerPx, 4);
+        topAiRaster->paintDeviceForRead()->readRect(QRect(70, 100, 1, 1), innerEdgePx, 4);
+        topAiRaster->paintDeviceForRead()->readRect(QRect(67, 100, 1, 1), outerFeatherPx, 4);
+
+        // 1) 单向外羽化：选框最内缘 (x=70) 必须保持 alpha=255（100% 替换，绝不漏出底层黑污渍），外侧 3px 处呈柔和半透明过渡
+        QCOMPARE(innerEdgePx[3], static_cast<std::uint8_t>(255));
+        QVERIFY(outerFeatherPx[3] > 0 && outerFeatherPx[3] < 255);
+        // 2) 洞内外跨界谐波融合：即使框外 orig==ai，框内偏亮偏粉的 (237,200,177) 也应被精准拉回接近原纸色 (215,195,155)
+        QVERIFY2(centerPx[0] >= 208 && centerPx[0] <= 223,
+                 qPrintable(QStringLiteral("Expected interior-seam aligned R~215, got %1").arg(centerPx[0])));
+        QVERIFY2(centerPx[2] >= 148 && centerPx[2] <= 165,
+                 qPrintable(QStringLiteral("Expected interior-seam aligned B~155, got %1").arg(centerPx[2])));
+
+        // 5. 验证零撤销污染的按住对比原图预览 + AI 修复层局部柔边擦回原画 + 连通域聚类
+        const auto histCountBeforeCompare = boxDoc.history()->count();
+        const QUuid aiLayerId = boxDoc.activeLayerId();
+        QVERIFY(boxDoc.previewNodeVisible(aiLayerId, false));
+        QVERIFY(!boxDoc.findNode(aiLayerId)->isVisible());
+        QCOMPARE(boxDoc.history()->count(), histCountBeforeCompare); // 零撤销栈污染
+        QVERIFY(boxDoc.previewNodeVisible(aiLayerId, true));
+        QVERIFY(boxDoc.findNode(aiLayerId)->isVisible());
+
+        // 切回底层作为活动层，验证 beginPaintStrokeForLayer(aiLayerId) 仍精准擦除 AI 修复层而不伤及底层原画
+        boxDoc.setActiveLayer(boxDoc.activeGroupId(), bottomLayer->id());
+        auto eraseSess = boxDoc.beginPaintStrokeForLayer(aiLayerId);
+        QVERIFY(eraseSess.has_value());
+        const auto softEraseBrush = yh::algo::buildRadialBrushMask(24, 0.5f);
+        QVERIFY(boxDoc.applyEraseDab(*eraseSess, QPointF(100, 100), softEraseBrush, 1.0f));
+        QVERIFY(boxDoc.commitPaintStroke(*eraseSess, QStringLiteral("AI 修复局部擦回原画")));
+
+        std::uint8_t erasedAiPx[4] = {}, untouchedBasePx[4] = {};
+        topAiRaster->paintDeviceForRead()->readRect(QRect(100, 100, 1, 1), erasedAiPx, 4);
+        static_cast<const yh::doc::RasterLayer*>(bottomLayer.get())
+            ->paintDeviceForRead()->readRect(QRect(100, 100, 1, 1), untouchedBasePx, 4);
+        QCOMPARE(erasedAiPx[3], static_cast<std::uint8_t>(0));   // AI 修复层中心已擦透露出原画
+        QCOMPARE(untouchedBasePx[0], static_cast<std::uint8_t>(20)); // 底层原画丝毫未损
+
+        // 单步撤销恢复被擦除的 AI 修复像素
+        boxDoc.history()->undo();
+        topAiRaster->paintDeviceForRead()->readRect(QRect(100, 100, 1, 1), erasedAiPx, 4);
+        QCOMPARE(erasedAiPx[3], static_cast<std::uint8_t>(255));
+
+        // 验证多处分散涂抹连通域聚类（近处合并、远处拆分）
+        constexpr int cw = 900;
+        constexpr int ch = 300;
+        std::vector<std::uint8_t> clusterMask(static_cast<std::size_t>(cw) * ch, 0);
+        auto fillSpot = [&](int cx, int cy, int rad) {
+            for (int y = cy - rad; y <= cy + rad; ++y) {
+                for (int x = cx - rad; x <= cx + rad; ++x) {
+                    if (x >= 0 && x < cw && y >= 0 && y < ch) {
+                        clusterMask[static_cast<std::size_t>(y) * cw + static_cast<std::size_t>(x)] = 255;
+                    }
+                }
+            }
+        };
+        fillSpot(60, 80, 14);   // 左上污点 A1
+        fillSpot(140, 100, 14); // 紧邻 A1（间距 < 220px），应合并入同一集群
+        fillSpot(820, 220, 14); // 远端右下污点 B（间距 > 600px），应拆分为第 2 集群
+        const auto clusters = yh::algo::clusterPaintedMaskComponents(clusterMask.data(), cw, ch, 220, 1200);
+        QCOMPARE(clusters.size(), static_cast<std::size_t>(2));
+        QVERIFY(clusters[0].x < 100 && clusters[0].width >= 80);
+        QVERIFY(clusters[1].x > 750 && clusters[1].width <= 40);
+    }
 }
 
 void TestDocumentModel::autoColorCardDetectCalibrateRbfTweakAndBakeUndo()

@@ -28,8 +28,11 @@ public:
     // 内置 VL 整图修复提示词专家系统提示词（古籍整页修复）
     static QString defaultSystemPrompt();
 
-    // 内置 VL 书画局部涂抹精修系统提示词（双图锚定，仅修复红色标记区，严禁全局磨皮调色）
-    static QString localInpaintSystemPrompt();
+    // 内置 VL 书画局部修补系统提示词（按意图与单图/双图编辑目标定制，去除单一样本偏置）
+    static QString localInpaintSystemPrompt(
+        RestoreIntent intent = RestoreIntent::Auto,
+        bool singleImageEditTarget = true,
+        bool hasContextImage = false);
 
     // 清洗 VL 模型输出：剥离思考标签、Markdown 围栏与多余换行/引号，返回连贯修复指令正文
     static QString sanitizeGeneratedPrompt(const QString& rawText);

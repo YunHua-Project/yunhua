@@ -1723,19 +1723,145 @@ std::optional<PaintStrokeSession> Document::beginPaintStroke()
     if (!canPaintOnActiveLayer()) {
         return std::nullopt;
     }
-    auto group = activeGroup();
-    auto raster = std::static_pointer_cast<RasterLayer>(activeLayer());
+    return beginPaintStrokeForLayer(m_activeLayerId);
+}
 
-    PaintStrokeSession session;
-    session.groupId = group->id();
-    session.layerId = raster->id();
-    session.totalOffset = group->offset() + raster->offset();
-    session.preStrokePyramid = raster->pyramid();
-    session.livePyramid = session.preStrokePyramid->cloneShallow();
-    session.strokeBuffer = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+std::optional<PaintStrokeSession> Document::beginPaintStrokeForLayer(const QUuid& layerId)
+{
+    if (layerId.isNull()) {
+        return std::nullopt;
+    }
+    for (const auto& group : m_groups) {
+        if (!group || group->isLocked() || !group->isVisible()) {
+            continue;
+        }
+        auto child = group->findChild(layerId);
+        if (!child || child->type() != LayerType::Raster || child->isLocked() || !child->isVisible()) {
+            continue;
+        }
+        auto raster = std::static_pointer_cast<RasterLayer>(child);
+        PaintStrokeSession session;
+        session.groupId = group->id();
+        session.layerId = raster->id();
+        session.totalOffset = group->offset() + raster->offset();
+        session.preStrokePyramid = raster->pyramid();
+        session.livePyramid = session.preStrokePyramid->cloneShallow();
+        session.strokeBuffer = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
 
-    raster->replacePyramid(session.livePyramid);
-    return session;
+        raster->replacePyramid(session.livePyramid);
+        return session;
+    }
+    return std::nullopt;
+}
+
+bool Document::applyEraseDab(
+    PaintStrokeSession& session,
+    const QPointF& dstCenterCanvas,
+    const algo::RadialBrushMask& brushMask,
+    float opacity01)
+{
+    if (!session.preStrokePyramid || !session.livePyramid || !session.strokeBuffer
+        || brushMask.size <= 0 || brushMask.alpha.empty()) {
+        return false;
+    }
+
+    const float clampedOp = std::clamp(opacity01, 0.01f, 1.0f);
+    const int size = brushMask.size;
+    const QRect canvasRect(QPoint(0, 0), m_canvasSize);
+    const int rawLeft = static_cast<int>(std::floor(dstCenterCanvas.x() - static_cast<double>(size) * 0.5 + 0.5));
+    const int rawTop = static_cast<int>(std::floor(dstCenterCanvas.y() - static_cast<double>(size) * 0.5 + 0.5));
+    const QRect dabCanvas = QRect(rawLeft, rawTop, size, size).intersected(canvasRect);
+    if (dabCanvas.isEmpty()) {
+        return false;
+    }
+
+    const int w = dabCanvas.width();
+    const int h = dabCanvas.height();
+    const int stride = w * 4;
+    const int offX = dabCanvas.left() - rawLeft;
+    const int offY = dabCanvas.top() - rawTop;
+
+    const QRect dabLayer = dabCanvas.translated(-session.totalOffset);
+    std::vector<std::uint8_t> preBuf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U, 0);
+    std::vector<std::uint8_t> strokeBuf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U, 0);
+    std::vector<std::uint8_t> liveBuf(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U, 0);
+
+    session.preStrokePyramid->baseDeviceForRead()->readRect(dabLayer, preBuf.data(), stride);
+    session.strokeBuffer->readRect(dabCanvas, strokeBuf.data(), stride);
+    session.livePyramid->baseDeviceForRead()->readRect(dabLayer, liveBuf.data(), stride);
+
+    bool anyChanged = false;
+    for (int y = 0; y < h; ++y) {
+        const std::uint8_t* bRow = brushMask.alpha.data()
+            + static_cast<std::size_t>(y + offY) * static_cast<std::size_t>(size) + offX;
+        const std::uint8_t* preRow = preBuf.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
+        std::uint8_t* stkRow = strokeBuf.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
+        std::uint8_t* liveRow = liveBuf.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(stride);
+
+        for (int x = 0; x < w; ++x) {
+            const std::uint8_t ba = bRow[x];
+            if (ba == 0) {
+                continue;
+            }
+            const std::size_t pxOff = static_cast<std::size_t>(x) * 4U;
+            if (preRow[pxOff + 3] == 0) {
+                continue;
+            }
+            const std::uint8_t prevMax = stkRow[pxOff + 3];
+            const std::uint8_t newMax = std::max(prevMax, ba);
+            if (newMax == prevMax) {
+                continue;
+            }
+            stkRow[pxOff + 3] = newMax;
+
+            const float eraseFrac = (static_cast<float>(newMax) / 255.0f) * clampedOp;
+            const float keep = std::clamp(1.0f - eraseFrac, 0.0f, 1.0f);
+            const std::uint8_t na = static_cast<std::uint8_t>(std::lround(static_cast<float>(preRow[pxOff + 3]) * keep));
+            const std::uint8_t nr = std::min(na, static_cast<std::uint8_t>(std::lround(static_cast<float>(preRow[pxOff + 0]) * keep)));
+            const std::uint8_t ng = std::min(na, static_cast<std::uint8_t>(std::lround(static_cast<float>(preRow[pxOff + 1]) * keep)));
+            const std::uint8_t nb = std::min(na, static_cast<std::uint8_t>(std::lround(static_cast<float>(preRow[pxOff + 2]) * keep)));
+            if (liveRow[pxOff + 0] != nr || liveRow[pxOff + 1] != ng
+                || liveRow[pxOff + 2] != nb || liveRow[pxOff + 3] != na) {
+                liveRow[pxOff + 0] = nr;
+                liveRow[pxOff + 1] = ng;
+                liveRow[pxOff + 2] = nb;
+                liveRow[pxOff + 3] = na;
+                anyChanged = true;
+            }
+        }
+    }
+
+    if (!anyChanged) {
+        return false;
+    }
+
+    session.strokeBuffer->writeRect(dabCanvas, strokeBuf.data(), stride);
+    session.livePyramid->baseDeviceForWrite()->writeRect(dabLayer, liveBuf.data(), stride);
+
+    const QSize pyrSize = session.livePyramid->baseSize().isValid() ? session.livePyramid->baseSize() : m_canvasSize;
+    const QRect pyrDirty = dabLayer.intersected(QRect(QPoint(0, 0), pyrSize));
+    if (!pyrDirty.isEmpty()) {
+        session.livePyramid->updateDirtyRect(pyrSize, pyrDirty);
+    }
+
+    session.dirtyCanvasRect = session.dirtyCanvasRect.isEmpty()
+        ? dabCanvas
+        : session.dirtyCanvasRect.united(dabCanvas);
+    ++m_visualRevision;
+    emit dirtyRectChanged(dabCanvas);
+    return true;
+}
+
+bool Document::previewNodeVisible(const QUuid& nodeId, bool visible)
+{
+    auto node = findNode(nodeId);
+    if (!node || node->isVisible() == visible) {
+        return false;
+    }
+    node->setVisible(visible);
+    ++m_visualRevision;
+    emit dirtyRectChanged(QRect(QPoint(0, 0), m_canvasSize));
+    return true;
 }
 
 bool Document::applyCloneDab(
@@ -2019,10 +2145,11 @@ bool Document::applyAiRestoredPatch(
     const int roiStride = roiW * 4;
     const std::size_t roiBytes = static_cast<std::size_t>(roiW) * static_cast<std::size_t>(roiH) * 4U;
 
-    // 读取原始全局合成上下文（用于边界调和色彩对齐）
+    // 读取原始合成上下文：新建顶层图层时取全部可见层，融合到当前层时仅取当前层及以下（防止上方图层被误烘焙）
+    const SampleScope sampleScope = outputToNewLayer ? SampleScope::AllLayers : SampleScope::CurrentAndBelow;
     const CompositeBuffer origContext = m_projection.compositeSampleRegion(
         *this,
-        SampleScope::AllLayers,
+        sampleScope,
         group->id(),
         activeRaster ? activeRaster->id() : QUuid(),
         clampedRoi);
@@ -2098,13 +2225,8 @@ bool Document::applyAiRestoredPatch(
         auto layer = std::make_shared<RasterLayer>(finalName, std::move(device), m_canvasSize);
         layer->setOffset(-group->offset());
 
-        std::size_t insertPos = group->children().size();
-        if (auto curLayer = activeLayer()) {
-            const int idx = group->indexOfChild(curLayer->id());
-            if (idx >= 0) {
-                insertPos = static_cast<std::size_t>(idx + 1);
-            }
-        }
+        // 新建修复层始终插入到活动组最顶层，确保不被上方已有图层遮挡
+        const std::size_t insertPos = group->children().size();
         m_history.push(std::make_unique<AddLayerCommand>(
             this, group->id(), insertPos, std::move(layer), QStringLiteral("AI 自动修复 (新图层)")));
         return true;
@@ -2127,6 +2249,130 @@ bool Document::applyAiRestoredPatch(
         std::move(oldPyramid),
         std::move(newPyramid),
         dirtyCanvas,
+        QStringLiteral("AI 自动修复")));
+    return true;
+}
+
+bool Document::applyPrecomputedAiPatches(
+    const std::vector<PrecomputedAiPatch>& patches,
+    bool outputToNewLayer,
+    const QString& newLayerName,
+    QUuid* outCreatedLayerId)
+{
+    if (outCreatedLayerId) {
+        *outCreatedLayerId = QUuid();
+    }
+    if (patches.empty()) {
+        return false;
+    }
+
+    const QRect canvasRect(QPoint(0, 0), m_canvasSize);
+    auto group = activeGroup();
+    if (!group) {
+        if (!outputToNewLayer) {
+            return false;
+        }
+        addGroup();
+        group = activeGroup();
+        if (!group) {
+            return false;
+        }
+    }
+
+    std::shared_ptr<RasterLayer> activeRaster;
+    if (!outputToNewLayer) {
+        if (!canPaintOnActiveLayer()) {
+            return false;
+        }
+        activeRaster = std::static_pointer_cast<RasterLayer>(activeLayer());
+        if (!activeRaster) {
+            return false;
+        }
+    }
+
+    auto validPatch = [&canvasRect](const PrecomputedAiPatch& p) {
+        return !p.dirtyCanvasRect.isEmpty()
+            && canvasRect.contains(p.dirtyCanvasRect)
+            && p.strideBytes >= p.dirtyCanvasRect.width() * 4
+            && p.pixelsRgba8Premul.size() >= static_cast<std::size_t>(p.dirtyCanvasRect.height())
+                * static_cast<std::size_t>(p.strideBytes);
+    };
+
+    if (outputToNewLayer) {
+        auto device = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+        bool anyWritten = false;
+        for (const PrecomputedAiPatch& p : patches) {
+            if (!validPatch(p)) {
+                continue;
+            }
+            const int w = p.dirtyCanvasRect.width();
+            const int h = p.dirtyCanvasRect.height();
+            const int dstStride = w * 4;
+            std::vector<std::uint8_t> merged(static_cast<std::size_t>(w) * static_cast<std::size_t>(h) * 4U, 0);
+            device->readRect(p.dirtyCanvasRect, merged.data(), dstStride);
+            for (int y = 0; y < h; ++y) {
+                const std::uint8_t* srcRow = p.pixelsRgba8Premul.data()
+                    + static_cast<std::ptrdiff_t>(y) * p.strideBytes;
+                std::uint8_t* dstRow = merged.data()
+                    + static_cast<std::ptrdiff_t>(y) * dstStride;
+                algo::blendRgba8PremulRow(dstRow, srcRow, static_cast<std::size_t>(w), 1.0f, algo::BlendMode::Normal);
+            }
+            device->writeRect(p.dirtyCanvasRect, merged.data(), dstStride);
+            anyWritten = true;
+        }
+        if (!anyWritten) {
+            return false;
+        }
+
+        const QString finalName = newLayerName.trimmed().isEmpty()
+            ? QStringLiteral("AI 自动修复")
+            : newLayerName.trimmed();
+        auto layer = std::make_shared<RasterLayer>(finalName, std::move(device), m_canvasSize);
+        layer->setOffset(-group->offset());
+        const QUuid createdId = layer->id();
+
+        const std::size_t insertPos = group->children().size();
+        m_history.push(std::make_unique<AddLayerCommand>(
+            this, group->id(), insertPos, std::move(layer), QStringLiteral("AI 自动修复 (新图层)")));
+        if (outCreatedLayerId) {
+            *outCreatedLayerId = createdId;
+        }
+        return true;
+    }
+
+    auto oldPyramid = activeRaster->pyramid();
+    auto newPyramid = oldPyramid->cloneShallow();
+    const QPoint totalOffset = group->offset() + activeRaster->offset();
+    const QSize pyrSize = newPyramid->baseSize().isValid() ? newPyramid->baseSize() : m_canvasSize;
+    QRect unitedDirtyCanvas;
+    bool anyWritten = false;
+
+    for (const PrecomputedAiPatch& p : patches) {
+        if (!validPatch(p)) {
+            continue;
+        }
+        const QRect dirtyLayer = p.dirtyCanvasRect.translated(-totalOffset);
+        newPyramid->baseDeviceForWrite()->writeRect(dirtyLayer, p.pixelsRgba8Premul.data(), p.strideBytes);
+        const QRect pyrDirty = dirtyLayer.intersected(QRect(QPoint(0, 0), pyrSize));
+        if (!pyrDirty.isEmpty()) {
+            newPyramid->updateDirtyRect(pyrSize, pyrDirty);
+        }
+        unitedDirtyCanvas = unitedDirtyCanvas.isEmpty()
+            ? p.dirtyCanvasRect
+            : unitedDirtyCanvas.united(p.dirtyCanvasRect);
+        anyWritten = true;
+    }
+
+    if (!anyWritten || unitedDirtyCanvas.isEmpty()) {
+        return false;
+    }
+
+    m_history.push(std::make_unique<PaintStrokeCommand>(
+        this,
+        std::move(activeRaster),
+        std::move(oldPyramid),
+        std::move(newPyramid),
+        unitedDirtyCanvas,
         QStringLiteral("AI 自动修复")));
     return true;
 }

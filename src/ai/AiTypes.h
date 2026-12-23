@@ -71,17 +71,31 @@ struct AiRestorePromptConfig {
 
 enum class RestorePromptScene {
     FullImage = 0,    // 整图修复（古籍修复：沿用 4 维度修复指令专家提示词）
-    LocalInpaint = 1, // 局部涂抹修补（书画修复：双图锚定 + 保持原画高频肌理不变）
+    LocalInpaint = 1, // 局部修补（书画修复：中景+局部双视野定位，输出精准正面单图修复指令）
+};
+
+enum class RestoreIntent {
+    Auto = 0,              // 智能修复：自动判断瑕疵/折痕/残缺结构
+    RemoveBlemish = 1,     // 去污除斑：清除污渍/霉斑/虫洞/水渍，忠实保留底纸绢纹
+    RemoveCrease = 2,      // 去折痕/裂纹：消除折痕龟裂并自然接续墨线与肌理
+    ReconstructDetail = 3, // 残缺补全：结合周边结构推理补全残缺画面/笔画
 };
 
 struct AiRestorePromptRequest {
-    QByteArray imageBytes; // 图 1：待分析的干净原图编码字节流（PNG 或 JPEG）
+    QByteArray imageBytes; // 主局部干净原图编码字节流（PNG 或 JPEG，即 Seedream 实际编辑底图）
     QString mimeType = QStringLiteral("image/jpeg");
-    QByteArray markedImageBytes; // 可选图 2（局部修补模式）：带高对比半透明红色涂抹标记的同构图定位图
+    QByteArray markedImageBytes; // 可选局部定位图（仅给 VL 看：高亮标出用户框选/涂抹的目标范围）
     QString markedMimeType = QStringLiteral("image/png");
+    QByteArray contextImageBytes; // 可选中景上下文缩略图（来自高层 Mipmap，1GB TIF 毫秒级提取，标出 ROI 位置）
+    QString contextMimeType = QStringLiteral("image/jpeg");
+    QRect normalizedContextRoiBox1000; // 可选：局部 ROI 在中景图中的归一化包围盒 [0..1000]
     RestorePromptScene scene = RestorePromptScene::FullImage;
-    QRect normalizedMaskBox1000; // 可选：涂抹区域在图中的归一化包围盒 [0..1000]
-    QString calligraphyStyleHint; // 可选：当前页已识别书体风格参考
+    RestoreIntent intent = RestoreIntent::Auto;
+    bool singleImageEditTarget = true; // true = 为 Seedream 纯单图编辑生成正面指令（不提及图1/图2/彩色标记）
+    bool enableReasoning = true;       // LocalInpaint 场景默认开启低深度思考（reasoning_effort=low）提升定位准确度
+    QRect normalizedMaskBox1000;       // 可选：目标区域在局部 ROI 中的归一化包围盒 [0..1000]
+    QString userGuidance;              // 可选：用户补充的简短意图提示
+    QString calligraphyStyleHint;      // 可选：当前页已识别书体风格参考
 };
 
 struct AiRestorePromptResult {

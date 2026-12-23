@@ -2063,23 +2063,50 @@ bool alignAiRestoredRoi(
         return false;
     }
 
-    // 2) 缩放到 <= 512px 工作尺寸执行高通相位相关与掩码高斯牛顿亚像素配准（< 10ms）
+    // 2) 缩放到 <= 768px 工作尺寸执行高通粗搜与蒙版邻域加权高斯牛顿亚像素配准
     const int maxSide = std::max(width, height);
-    const double workScale = (maxSide > 512) ? (512.0 / static_cast<double>(maxSide)) : 1.0;
+    const double workScale = (maxSide > 768) ? (768.0 / static_cast<double>(maxSide)) : 1.0;
     const int workW = std::max(32, static_cast<int>(std::lround(static_cast<double>(width) * workScale)));
     const int workH = std::max(32, static_cast<int>(std::lround(static_cast<double>(height) * workScale)));
     const double sxToFull = static_cast<double>(width) / static_cast<double>(workW);
     const double syToFull = static_cast<double>(height) / static_cast<double>(workH);
 
-    cv::Mat oWork, aWork, vWork;
+    cv::Mat oWork, aWork, vWork, hWork;
     if (workW == width && workH == height) {
         oWork = origGray;
         aWork = aiGray;
         vWork = validMask;
+        hWork = holeDilated;
     } else {
         cv::resize(origGray, oWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_AREA);
         cv::resize(aiGray, aWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_AREA);
         cv::resize(validMask, vWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_NEAREST);
+        cv::resize(holeDilated, hWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_NEAREST);
+    }
+
+    // 构建蒙版邻域距离权重图：距离蒙版外围越近权重越高（最高 3x），优先确保蒙版交界处墨线严丝合缝
+    cv::Mat invHoleWork(workH, workW, CV_8UC1);
+    for (int y = 0; y < workH; ++y) {
+        const std::uint8_t* hr = hWork.ptr<std::uint8_t>(y);
+        std::uint8_t* ir = invHoleWork.ptr<std::uint8_t>(y);
+        for (int x = 0; x < workW; ++x) {
+            ir[x] = (hr[x] == 0) ? 255 : 0;
+        }
+    }
+    cv::Mat distFromHole;
+    cv::distanceTransform(invHoleWork, distFromHole, cv::DIST_L2, 3);
+    const float ringSpanWork = std::clamp(static_cast<float>(std::min(workW, workH)) * 0.22f, 24.0f, 128.0f);
+    cv::Mat spatialWeight(workH, workW, CV_32FC1, cv::Scalar(1.0f));
+    for (int y = 0; y < workH; ++y) {
+        const float* dr = distFromHole.ptr<float>(y);
+        float* wr = spatialWeight.ptr<float>(y);
+        for (int x = 0; x < workW; ++x) {
+            const float d = dr[x];
+            if (d < ringSpanWork) {
+                const float t = 1.0f - (d / ringSpanWork);
+                wr[x] = 1.0f + 2.0f * t * t;
+            }
+        }
     }
 
     cv::Scalar oMean, oStd, aMean, aStd;
@@ -2091,8 +2118,8 @@ bool alignAiRestoredRoi(
 
     // 提取零均值高通纹理特征，屏蔽整体色温/亮度漂移对配准的干扰
     cv::Mat oBlur, aBlur;
-    cv::GaussianBlur(oWork, oBlur, cv::Size(0, 0), 3.5);
-    cv::GaussianBlur(aWork, aBlur, cv::Size(0, 0), 3.5);
+    cv::GaussianBlur(oWork, oBlur, cv::Size(0, 0), 3.0);
+    cv::GaussianBlur(aWork, aBlur, cv::Size(0, 0), 3.0);
     cv::Mat oHp = oWork - oBlur;
     cv::Mat aHp = aWork - aBlur;
 
@@ -2109,27 +2136,29 @@ bool alignAiRestoredRoi(
     double pcResponse = 0.0;
     const cv::Point2d pcShift = cv::phaseCorrelate(aMasked, oMasked, hann, &pcResponse);
 
-    // 评估任意 2x3 仿射映射在有效未涂抹区的高通 MAE 与归一化互相关 NCC
+    // 评估任意 2x3 仿射映射在有效未涂抹区的高通邻域加权 MAE 与归一化互相关 NCC
     struct AlignScore {
         double mae = 1e9;
         double ncc = -1.0;
     };
-    auto evalWarp = [&](double tx, double ty, double dScaleX, double dScaleY) -> AlignScore {
+    auto evalWarp = [&](double tx, double ty, double dScaleX, double dScaleY, int stride = 1) -> AlignScore {
         const double cx = static_cast<double>(workW) * 0.5;
         const double cy = static_cast<double>(workH) * 0.5;
         const double invSx = 1.0 / (1.0 + dScaleX);
         const double invSy = 1.0 / (1.0 + dScaleY);
 
         double sumAbs = 0.0;
+        double sumW = 0.0;
         double dot = 0.0;
         double normO = 0.0;
         double normA = 0.0;
         int cnt = 0;
 
-        for (int y = 2; y < workH - 2; ++y) {
+        for (int y = 2; y < workH - 2; y += stride) {
             const std::uint8_t* vRow = vWork.ptr<std::uint8_t>(y);
             const float* oRow = oHp.ptr<float>(y);
-            for (int x = 2; x < workW - 2; ++x) {
+            const float* wRow = spatialWeight.ptr<float>(y);
+            for (int x = 2; x < workW - 2; x += stride) {
                 if (vRow[x] == 0) {
                     continue;
                 }
@@ -2147,41 +2176,71 @@ bool alignAiRestoredRoi(
                 const float av = (r0[ix] * (1.0f - fx) + r0[ix + 1] * fx) * (1.0f - fy)
                     + (r1[ix] * (1.0f - fx) + r1[ix + 1] * fx) * fy;
                 const float ov = oRow[x];
-                sumAbs += std::abs(static_cast<double>(ov - av));
-                dot += static_cast<double>(ov) * static_cast<double>(av);
-                normO += static_cast<double>(ov) * static_cast<double>(ov);
-                normA += static_cast<double>(av) * static_cast<double>(av);
+                const double sw = static_cast<double>(wRow[x]);
+                sumAbs += sw * std::abs(static_cast<double>(ov - av));
+                sumW += sw;
+                dot += sw * static_cast<double>(ov) * static_cast<double>(av);
+                normO += sw * static_cast<double>(ov) * static_cast<double>(ov);
+                normA += sw * static_cast<double>(av) * static_cast<double>(av);
                 ++cnt;
             }
         }
         AlignScore sc;
-        if (cnt > 256 && normO > 1e-6 && normA > 1e-6) {
-            sc.mae = sumAbs / static_cast<double>(cnt);
+        if (cnt > 128 && sumW > 1e-6 && normO > 1e-6 && normA > 1e-6) {
+            sc.mae = sumAbs / sumW;
             sc.ncc = dot / std::sqrt(normO * normA);
         }
         return sc;
     };
 
-    const AlignScore baseScore = evalWarp(0.0, 0.0, 0.0, 0.0);
+    const AlignScore baseScore = evalWarp(0.0, 0.0, 0.0, 0.0, 1);
     const double maxShiftFull = std::min(18.0, static_cast<double>(std::min(width, height)) * 0.06);
     const double maxShiftWorkX = maxShiftFull / sxToFull;
     const double maxShiftWorkY = maxShiftFull / syToFull;
 
-    // 校验相位相关候选（同时测试 +shift 与 -shift，杜绝符号误判）
+    // 校验相位相关候选并叠加轻量粗网格搜索（彻底规避大洞口掩码在 phaseCorrelate 中导致的 (0,0) 自相关假峰）
     double bestTx = 0.0;
     double bestTy = 0.0;
     AlignScore bestScore = baseScore;
-    if (pcResponse >= 0.08) {
+    if (pcResponse >= 0.05) {
         const std::array<cv::Point2d, 2> candidates = {pcShift, cv::Point2d(-pcShift.x, -pcShift.y)};
         for (const cv::Point2d& cand : candidates) {
             if (std::abs(cand.x) <= maxShiftWorkX && std::abs(cand.y) <= maxShiftWorkY) {
-                const AlignScore sc = evalWarp(cand.x, cand.y, 0.0, 0.0);
+                const AlignScore sc = evalWarp(cand.x, cand.y, 0.0, 0.0, 1);
                 if (sc.mae < bestScore.mae && sc.ncc >= bestScore.ncc) {
                     bestScore = sc;
                     bestTx = cand.x;
                     bestTy = cand.y;
                 }
             }
+        }
+    }
+
+    const int coarseMaxX = std::min(8, static_cast<int>(std::floor(maxShiftWorkX)));
+    const int coarseMaxY = std::min(8, static_cast<int>(std::floor(maxShiftWorkY)));
+    const int coarseStride = (std::max(workW, workH) > 384) ? 3 : 2;
+    double coarseBestTx = bestTx;
+    double coarseBestTy = bestTy;
+    AlignScore coarseBest = evalWarp(bestTx, bestTy, 0.0, 0.0, coarseStride);
+    for (int cy = -coarseMaxY; cy <= coarseMaxY; cy += 2) {
+        for (int cx = -coarseMaxX; cx <= coarseMaxX; cx += 2) {
+            if (cx == 0 && cy == 0) {
+                continue;
+            }
+            const AlignScore sc = evalWarp(static_cast<double>(cx), static_cast<double>(cy), 0.0, 0.0, coarseStride);
+            if (sc.mae < coarseBest.mae && sc.ncc > coarseBest.ncc) {
+                coarseBest = sc;
+                coarseBestTx = static_cast<double>(cx);
+                coarseBestTy = static_cast<double>(cy);
+            }
+        }
+    }
+    if (coarseBestTx != bestTx || coarseBestTy != bestTy) {
+        const AlignScore fullCheck = evalWarp(coarseBestTx, coarseBestTy, 0.0, 0.0, 1);
+        if (fullCheck.mae < bestScore.mae && fullCheck.ncc >= bestScore.ncc) {
+            bestScore = fullCheck;
+            bestTx = coarseBestTx;
+            bestTy = coarseBestTy;
         }
     }
 
@@ -2210,6 +2269,7 @@ bool alignAiRestoredRoi(
             for (int y = 2; y < workH - 2; ++y) {
                 const std::uint8_t* vRow = vWork.ptr<std::uint8_t>(y);
                 const float* oRow = oHp.ptr<float>(y);
+                const float* swRow = spatialWeight.ptr<float>(y);
                 for (int x = 2; x < workW - 2; ++x) {
                     if (vRow[x] == 0) {
                         continue;
@@ -2238,7 +2298,8 @@ bool alignAiRestoredRoi(
                     const double gy = sampleBilinear(gradY);
                     const double err = static_cast<double>(oRow[x]) - av;
                     const double absErr = std::abs(err);
-                    const double wHuber = (absErr <= kHuberDelta) ? 1.0 : (kHuberDelta / absErr);
+                    const double wHuber = ((absErr <= kHuberDelta) ? 1.0 : (kHuberDelta / absErr))
+                        * static_cast<double>(swRow[x]);
 
                     // 雅可比 d(aHp(sx, sy)) / d(tx, ty, dsx, dsy)
                     double J[4] = {
@@ -2312,12 +2373,12 @@ bool alignAiRestoredRoi(
 
     const double fullTx = chosenTx * sxToFull;
     const double fullTy = chosenTy * syToFull;
-    const bool nonTrivialShift = std::hypot(fullTx, fullTy) >= 0.20
+    const bool nonTrivialShift = std::hypot(fullTx, fullTy) >= 0.25
         || std::abs(chosenDsx) * static_cast<double>(width) >= 0.35
         || std::abs(chosenDsy) * static_cast<double>(height) >= 0.35;
-    const bool clearlyImproved = (chosenScore.mae < baseScore.mae * 0.97)
-        && (chosenScore.ncc > baseScore.ncc + 0.008)
-        && (chosenScore.ncc >= 0.35);
+    const bool clearlyImproved = (chosenScore.mae < baseScore.mae * 0.985)
+        && (chosenScore.ncc > baseScore.ncc + 0.004)
+        && (chosenScore.ncc >= 0.25);
 
     if (!nonTrivialShift || !clearlyImproved) {
         return false;
@@ -2378,69 +2439,54 @@ bool blendAiRestoredRoi(
     }
 
     const std::size_t total = static_cast<std::size_t>(width) * static_cast<std::size_t>(height);
-    std::vector<std::uint8_t> mask(paintedMaskAlpha8, paintedMaskAlpha8 + total);
-
-    bool anyMask = false;
-    for (std::uint8_t v : mask) {
-        if (v > 0) {
-            anyMask = true;
-            break;
+    std::uint8_t maxMaskVal = 0;
+    for (std::size_t i = 0; i < total; ++i) {
+        if (paintedMaskAlpha8[i] > maxMaskVal) {
+            maxMaskVal = paintedMaskAlpha8[i];
         }
     }
-    if (!anyMask) {
+    if (maxMaskVal == 0) {
         return false;
     }
 
-    // 1) 可选边缘羽化（2-Pass 可分离滑动盒滤波近似高斯平滑）
+    // 1) 单向外羽化（Outward-Only Distance Transform Feathering）：
+    //    - 用户框选/涂抹的核心区域内部权重严格保持 1.0（100% 替换，绝不让原始污渍/白斑从边缘透出鬼影）；
+    //    - 仅在核心区域外侧 featherRadiusPx 缓冲环带内按欧氏距离做余弦平滑衰减 (1.0 -> 0.0)。
     const int feather = std::clamp(featherRadiusPx, 0, 32);
+    std::vector<float> blendMask01(total, 0.0f);
+    for (std::size_t i = 0; i < total; ++i) {
+        blendMask01[i] = static_cast<float>(paintedMaskAlpha8[i]) / 255.0f;
+    }
+
     if (feather > 0) {
-        std::vector<std::uint8_t> tmp(total, 0);
-        const int r = std::max(1, (feather + 1) / 2);
-        for (int pass = 0; pass < 2; ++pass) {
-            // 水平滑动和
-            for (int y = 0; y < height; ++y) {
-                const std::uint8_t* rowIn = mask.data() + static_cast<std::size_t>(y) * width;
-                std::uint8_t* rowOut = tmp.data() + static_cast<std::size_t>(y) * width;
-                int acc = 0;
-                int cnt = 0;
-                for (int x = 0; x <= std::min(width - 1, r); ++x) {
-                    acc += rowIn[x];
-                    ++cnt;
-                }
-                for (int x = 0; x < width; ++x) {
-                    rowOut[x] = static_cast<std::uint8_t>((acc + cnt / 2) / std::max(1, cnt));
-                    const int addX = x + r + 1;
-                    if (addX < width) {
-                        acc += rowIn[addX];
-                        ++cnt;
-                    }
-                    const int remX = x - r;
-                    if (remX >= 0) {
-                        acc -= rowIn[remX];
-                        --cnt;
-                    }
+        const std::uint8_t coreThresh = (maxMaskVal >= 128) ? 128 : 1;
+        cv::Mat outsideBin(height, width, CV_8UC1, cv::Scalar(255));
+        for (int y = 0; y < height; ++y) {
+            std::uint8_t* oRow = outsideBin.ptr<std::uint8_t>(y);
+            const std::uint8_t* mRow = paintedMaskAlpha8 + static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+            for (int x = 0; x < width; ++x) {
+                if (mRow[x] >= coreThresh) {
+                    oRow[x] = 0;
                 }
             }
-            // 垂直滑动和
+        }
+        cv::Mat distOut;
+        cv::distanceTransform(outsideBin, distOut, cv::DIST_L2, cv::DIST_MASK_PRECISE);
+        constexpr float kPi = 3.14159265358979323846f;
+        const float fRad = static_cast<float>(feather);
+        for (int y = 0; y < height; ++y) {
+            const float* dRow = distOut.ptr<float>(y);
+            const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
             for (int x = 0; x < width; ++x) {
-                int acc = 0;
-                int cnt = 0;
-                for (int y = 0; y <= std::min(height - 1, r); ++y) {
-                    acc += tmp[static_cast<std::size_t>(y) * width + x];
-                    ++cnt;
-                }
-                for (int y = 0; y < height; ++y) {
-                    mask[static_cast<std::size_t>(y) * width + x] =
-                        static_cast<std::uint8_t>((acc + cnt / 2) / std::max(1, cnt));
-                    const int addY = y + r + 1;
-                    if (addY < height) {
-                        acc += tmp[static_cast<std::size_t>(addY) * width + x];
-                        ++cnt;
-                    }
-                    const int remY = y - r;
-                    if (remY >= 0) {
-                        acc -= tmp[static_cast<std::size_t>(remY) * width + x];
-                        --cnt;
+                const float d = dRow[x];
+                if (d <= 0.0f) {
+                    blendMask01[rowOff + static_cast<std::size_t>(x)] = 1.0f;
+                } else if (d < fRad) {
+                    const float t = d / fRad;
+                    const float wOut = 0.5f * (1.0f + std::cos(kPi * t));
+                    float& cur = blendMask01[rowOff + static_cast<std::size_t>(x)];
+                    if (wOut > cur) {
+                        cur = wOut;
                     }
                 }
             }
@@ -2472,135 +2518,204 @@ bool blendAiRestoredRoi(
         }
     }
 
-    // 3) 可选低频边界调和色彩对齐：
-    //    先用掩码归一化高斯低通滤波（屏蔽破损洞内像素渗色、滤除绢纹/墨线高频噪点），
-    //    再沿蒙版外环采样并剔除离群尖峰，最后通过多重网格谐波平滑补偿低频白平衡/光照漂移。
+    // 3) 洞内外跨界谐波无缝融合（Farbman / Poisson Seamless Cloning 等价膜方程）：
+    //    以用户原始目标区 coreHole 为边界 ∂Ω，分别在洞外对 orig、洞内对 ai 做严格隔离的掩码归一化低通滤波，
+    //    跨界求真实接缝阶跃 δ|∂Ω = orig_out - ai_in，并在全体洞外区域设置非奇异 Dirichlet 边界求解多重网格谐波场：
+    //    - 即使 Seedream 保持洞外像素完全不变、仅在洞内产生偏亮/偏粉/色温漂移，也能精准消除可见补丁接缝；
+    //    - 同时对极深墨线施加黑场保护，防止暖纸提亮补偿把黑墨洗灰。
     if (seamlessColorMatch) {
-        std::vector<std::uint8_t> hole(total, 0);
+        const std::uint8_t coreThresh = (maxMaskVal >= 128) ? 128 : 1;
+        std::vector<std::uint8_t> coreHole(total, 0);
         std::vector<std::uint8_t> knownBnd(total, 0);
         std::vector<Float4> deltaField(total);
         int holeCnt = 0;
 
         for (std::size_t i = 0; i < total; ++i) {
-            if (mask[i] >= 16) {
-                hole[i] = 1;
+            if (paintedMaskAlpha8[i] >= coreThresh) {
+                coreHole[i] = 1;
                 ++holeCnt;
             }
         }
 
         if (holeCnt > 0) {
-            // 掩码归一化低通滤波：仅对洞外有效像素求局部低频均值，严防洞内白斑/黑洞向边界渗色
-            cv::Mat origRgbW(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
-            cv::Mat aiRgbW(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
-            cv::Mat validW(height, width, CV_32FC1, cv::Scalar(0.0f));
+            // 定义 outerHole（含外羽化缓冲环带）：origOut/aiOut 仅在 outerHole 外部采样，
+            // 避免用户涂抹紧贴污渍边角时残留污渍污染边界色差估计；
+            // aiIn 仅在 coreHole 内部采样，精准捕获仅发生在洞内的 AI 偏亮/偏粉跳变！
+            std::vector<std::uint8_t> outerHole(total, 0);
+            int outerFreeCnt = 0;
+            for (std::size_t i = 0; i < total; ++i) {
+                if (coreHole[i] != 0 || blendMask01[i] >= 0.06f) {
+                    outerHole[i] = 1;
+                } else if (origF[i].c[3] > 8.0f && aiF[i].c[3] > 8.0f) {
+                    ++outerFreeCnt;
+                }
+            }
+            const bool useOuterRing = (outerFreeCnt >= 32);
+
+            cv::Mat origOutRgb(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
+            cv::Mat aiOutRgb(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
+            cv::Mat outW(height, width, CV_32FC1, cv::Scalar(0.0f));
+            cv::Mat aiInRgb(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
+            cv::Mat aiInW(height, width, CV_32FC1, cv::Scalar(0.0f));
+
             for (int y = 0; y < height; ++y) {
-                cv::Vec3f* oRow = origRgbW.ptr<cv::Vec3f>(y);
-                cv::Vec3f* aRow = aiRgbW.ptr<cv::Vec3f>(y);
-                float* wRow = validW.ptr<float>(y);
+                cv::Vec3f* ooRow = origOutRgb.ptr<cv::Vec3f>(y);
+                cv::Vec3f* aoRow = aiOutRgb.ptr<cv::Vec3f>(y);
+                float* owRow = outW.ptr<float>(y);
+                cv::Vec3f* aiRow = aiInRgb.ptr<cv::Vec3f>(y);
+                float* awRow = aiInW.ptr<float>(y);
                 const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
                 for (int x = 0; x < width; ++x) {
                     const std::size_t idx = rowOff + static_cast<std::size_t>(x);
-                    if (hole[idx] == 0 && origF[idx].c[3] > 8.0f && aiF[idx].c[3] > 8.0f) {
-                        oRow[x] = cv::Vec3f(origF[idx].c[0], origF[idx].c[1], origF[idx].c[2]);
-                        aRow[x] = cv::Vec3f(aiF[idx].c[0], aiF[idx].c[1], aiF[idx].c[2]);
-                        wRow[x] = 1.0f;
+                    const bool isCleanExterior = useOuterRing ? (outerHole[idx] == 0) : (coreHole[idx] == 0);
+                    if (isCleanExterior && origF[idx].c[3] > 8.0f && aiF[idx].c[3] > 8.0f) {
+                        ooRow[x] = cv::Vec3f(origF[idx].c[0], origF[idx].c[1], origF[idx].c[2]);
+                        aoRow[x] = cv::Vec3f(aiF[idx].c[0], aiF[idx].c[1], aiF[idx].c[2]);
+                        owRow[x] = 1.0f;
+                    }
+                    if (coreHole[idx] != 0 && aiF[idx].c[3] > 8.0f) {
+                        aiRow[x] = cv::Vec3f(aiF[idx].c[0], aiF[idx].c[1], aiF[idx].c[2]);
+                        awRow[x] = 1.0f;
                     }
                 }
             }
 
-            const double lpSigma = std::clamp(static_cast<double>(std::min(width, height)) * 0.025, 2.5, 8.0);
-            cv::Mat origLowW, aiLowW, weightBlur;
-            cv::GaussianBlur(origRgbW, origLowW, cv::Size(0, 0), lpSigma);
-            cv::GaussianBlur(aiRgbW, aiLowW, cv::Size(0, 0), lpSigma);
-            cv::GaussianBlur(validW, weightBlur, cv::Size(0, 0), lpSigma);
+            const double lpInSigma = std::clamp(static_cast<double>(std::min(width, height)) * 0.015, 1.8, 5.0);
+            const double lpOutSigma = std::max(lpInSigma, static_cast<double>(feather) * 0.85 + 1.5);
+            cv::Mat origOutBlur, aiOutBlur, outWBlur, aiInBlur, aiInWBlur;
+            cv::GaussianBlur(origOutRgb, origOutBlur, cv::Size(0, 0), lpOutSigma);
+            cv::GaussianBlur(aiOutRgb, aiOutBlur, cv::Size(0, 0), lpOutSigma);
+            cv::GaussianBlur(outW, outWBlur, cv::Size(0, 0), lpOutSigma);
+            cv::GaussianBlur(aiInRgb, aiInBlur, cv::Size(0, 0), lpInSigma);
+            cv::GaussianBlur(aiInW, aiInWBlur, cv::Size(0, 0), lpInSigma);
 
-            // 收集紧邻洞外 1..4 像素环带的低频色差并计算稳健中位数，抑制残余墨线边界尖峰
-            struct RingSample {
+            // 沿 ∂(coreHole) 收集洞外边界像素 q，将洁净外区低通 origOutBlur 与紧邻洞内低通 aiInBlur 跨界求差
+            struct SeamSample {
                 std::size_t idx;
                 float d[3];
             };
-            std::vector<RingSample> ringSamples;
-            ringSamples.reserve(static_cast<std::size_t>(width + height) * 8U);
+            std::vector<SeamSample> seamSamples;
+            seamSamples.reserve(static_cast<std::size_t>(width + height) * 4U);
 
-            const int ringRad = std::clamp(std::min(width, height) / 48, 2, 4);
+            constexpr int kDirs4[4][2] = {{-1, 0}, {1, 0}, {0, -1}, {0, 1}};
             for (int y = 0; y < height; ++y) {
-                const cv::Vec3f* oRow = origLowW.ptr<cv::Vec3f>(y);
-                const cv::Vec3f* aRow = aiLowW.ptr<cv::Vec3f>(y);
-                const float* wRow = weightBlur.ptr<float>(y);
+                const cv::Vec3f* ooRow = origOutBlur.ptr<cv::Vec3f>(y);
+                const float* owRow = outWBlur.ptr<float>(y);
                 for (int x = 0; x < width; ++x) {
                     const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x);
-                    if (hole[idx] != 0 || origF[idx].c[3] <= 8.0f || aiF[idx].c[3] <= 8.0f || wRow[x] < 0.05f) {
+                    if (coreHole[idx] != 0 || origF[idx].c[3] <= 8.0f || owRow[x] < 1e-4f) {
                         continue;
                     }
-                    bool nearHole = false;
-                    for (int dy = -ringRad; dy <= ringRad && !nearHole; ++dy) {
-                        const int ny = y + dy;
-                        if (ny < 0 || ny >= height) continue;
-                        for (int dx = -ringRad; dx <= ringRad; ++dx) {
-                            const int nx = x + dx;
-                            if (nx < 0 || nx >= width) continue;
-                            if (hole[static_cast<std::size_t>(ny) * static_cast<std::size_t>(width) + static_cast<std::size_t>(nx)] != 0) {
-                                nearHole = true;
-                                break;
+                    cv::Vec3f aiAdjSum(0.0f, 0.0f, 0.0f);
+                    int aiAdjCnt = 0;
+                    for (const auto& dir : kDirs4) {
+                        const int nx = x + dir[0];
+                        const int ny = y + dir[1];
+                        if (nx < 0 || nx >= width || ny < 0 || ny >= height) {
+                            continue;
+                        }
+                        const std::size_t ni = static_cast<std::size_t>(ny) * static_cast<std::size_t>(width) + static_cast<std::size_t>(nx);
+                        if (coreHole[ni] != 0) {
+                            const float aw = aiInWBlur.ptr<float>(ny)[nx];
+                            if (aw >= 1e-4f) {
+                                aiAdjSum += aiInBlur.ptr<cv::Vec3f>(ny)[nx] * (1.0f / aw);
+                                ++aiAdjCnt;
                             }
                         }
                     }
-                    if (nearHole) {
-                        const float invW = 1.0f / wRow[x];
-                        const cv::Vec3f ol = oRow[x] * invW;
-                        const cv::Vec3f al = aRow[x] * invW;
-                        ringSamples.push_back(RingSample{idx, {ol[0] - al[0], ol[1] - al[1], ol[2] - al[2]}});
+                    if (aiAdjCnt > 0) {
+                        const cv::Vec3f ol = ooRow[x] * (1.0f / owRow[x]);
+                        const cv::Vec3f al = aiAdjSum * (1.0f / static_cast<float>(aiAdjCnt));
+                        seamSamples.push_back(SeamSample{idx, {ol[0] - al[0], ol[1] - al[1], ol[2] - al[2]}});
                     }
                 }
             }
 
-            if (!ringSamples.empty()) {
+            if (!seamSamples.empty()) {
+                // 计算每通道稳健中位数与 MAD（中位绝对偏差），压制边界偶发高反差墨线错位或残留污点尖峰
                 float med[3] = {0.0f, 0.0f, 0.0f};
-                std::vector<float> tmpVals(ringSamples.size());
+                float band[3] = {16.0f, 16.0f, 16.0f};
+                std::vector<float> tmpVals(seamSamples.size());
                 for (int k = 0; k < 3; ++k) {
-                    for (std::size_t i = 0; i < ringSamples.size(); ++i) {
-                        tmpVals[i] = ringSamples[i].d[k];
+                    for (std::size_t i = 0; i < seamSamples.size(); ++i) {
+                        tmpVals[i] = seamSamples[i].d[k];
                     }
                     const std::size_t mid = tmpVals.size() / 2U;
                     std::nth_element(tmpVals.begin(), tmpVals.begin() + static_cast<std::ptrdiff_t>(mid), tmpVals.end());
                     med[k] = tmpVals[mid];
+
+                    for (std::size_t i = 0; i < seamSamples.size(); ++i) {
+                        tmpVals[i] = std::abs(seamSamples[i].d[k] - med[k]);
+                    }
+                    std::nth_element(tmpVals.begin(), tmpVals.begin() + static_cast<std::ptrdiff_t>(mid), tmpVals.end());
+                    const float mad = tmpVals[mid];
+                    band[k] = std::clamp(2.5f * mad + 6.0f, 14.0f, 36.0f);
                 }
 
-                for (const RingSample& s : ringSamples) {
+                // 全体有效洞外区域标记为 knownBnd=1（保证多重网格各粗层均具备非奇异 Dirichlet 边界），
+                // 紧邻 ∂(coreHole) 的像素写入精确跨界接缝阶跃 robustD，其余外区以 med 占位
+                for (std::size_t i = 0; i < total; ++i) {
+                    if (coreHole[i] == 0 && origF[i].c[3] > 8.0f) {
+                        knownBnd[i] = 1;
+                        for (int k = 0; k < 3; ++k) {
+                            deltaField[i].c[k] = std::clamp(med[k], -55.0f, 55.0f);
+                        }
+                        deltaField[i].c[3] = 0.0f;
+                    }
+                }
+                for (const SeamSample& s : seamSamples) {
                     knownBnd[s.idx] = 1;
                     for (int k = 0; k < 3; ++k) {
-                        // 先围绕环带中位数收敛离群尖峰，再整体限幅 [-35, +35]，防止高反差墨线把修复区染脏
-                        const float robustD = std::clamp(s.d[k], med[k] - 12.0f, med[k] + 12.0f);
-                        deltaField[s.idx].c[k] = std::clamp(robustD, -35.0f, 35.0f);
+                        const float robustD = std::clamp(s.d[k], med[k] - band[k], med[k] + band[k]);
+                        deltaField[s.idx].c[k] = std::clamp(robustD, -55.0f, 55.0f);
                     }
                     deltaField[s.idx].c[3] = 0.0f;
                 }
 
-                const std::vector<PoissonGridLevel> hier = buildPoissonHierarchy(width, height, hole, knownBnd);
+                const std::vector<PoissonGridLevel> hier = buildPoissonHierarchy(width, height, coreHole, knownBnd);
                 std::vector<Float4> smoothDelta;
                 solveHarmonicFill(hier, deltaField, smoothDelta);
-                for (std::size_t i = 0; i < total; ++i) {
-                    if (hole[i] != 0) {
-                        aiF[i].c[0] = std::clamp(aiF[i].c[0] + smoothDelta[i].c[0], 0.0f, 255.0f);
-                        aiF[i].c[1] = std::clamp(aiF[i].c[1] + smoothDelta[i].c[1], 0.0f, 255.0f);
-                        aiF[i].c[2] = std::clamp(aiF[i].c[2] + smoothDelta[i].c[2], 0.0f, 255.0f);
+
+                for (int y = 0; y < height; ++y) {
+                    const cv::Vec3f* ooRow = origOutBlur.ptr<cv::Vec3f>(y);
+                    const cv::Vec3f* aoRow = aiOutBlur.ptr<cv::Vec3f>(y);
+                    const float* owRow = outWBlur.ptr<float>(y);
+                    const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+                    for (int x = 0; x < width; ++x) {
+                        const std::size_t i = rowOff + static_cast<std::size_t>(x);
+                        if (coreHole[i] != 0) {
+                            const float aiLuma = 0.299f * aiF[i].c[0] + 0.587f * aiF[i].c[1] + 0.114f * aiF[i].c[2];
+                            // 极暗墨线黑场保护：抑制正值提亮把深黑墨线洗灰，纸底亮区保持 100% 无缝对齐
+                            const float darkLiftFactor = std::clamp((aiLuma - 18.0f) / 48.0f, 0.15f, 1.0f);
+                            for (int k = 0; k < 3; ++k) {
+                                float d = smoothDelta[i].c[k];
+                                if (d > 0.0f && aiLuma < 66.0f) {
+                                    d *= darkLiftFactor;
+                                }
+                                aiF[i].c[k] = std::clamp(aiF[i].c[k] + d, 0.0f, 255.0f);
+                            }
+                        } else if (blendMask01[i] > 1e-4f && owRow[x] >= 1e-4f) {
+                            // 单向外羽化环带：按洞外局部低频差对齐（若洞外无偏色则差值为 0，若有全局偏色则同步拉齐）
+                            const float invW = 1.0f / owRow[x];
+                            const cv::Vec3f dOut = (ooRow[x] - aoRow[x]) * invW;
+                            for (int k = 0; k < 3; ++k) {
+                                const float d = std::clamp(dOut[k], -55.0f, 55.0f);
+                                aiF[i].c[k] = std::clamp(aiF[i].c[k] + d, 0.0f, 255.0f);
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // 4) 按羽化蒙版与不透明度合成至目标图层像素
+    // 4) 按单向外羽化蒙版与不透明度合成至目标图层像素
     std::memcpy(dstOutRgba8Premul, dstBaseRgba8Premul, total * 4U);
     bool anyModified = false;
 
     for (std::size_t i = 0; i < total; ++i) {
-        const std::uint8_t m = mask[i];
-        if (m == 0) {
-            continue;
-        }
-        const float effOp = (static_cast<float>(m) / 255.0f) * clampedOp;
-        if (effOp <= 1e-5f) {
+        const float effOp = blendMask01[i] * clampedOp;
+        if (effOp <= 1e-4f) {
             continue;
         }
 
@@ -2623,6 +2738,114 @@ bool blendAiRestoredRoi(
     }
 
     return anyModified;
+}
+
+std::vector<MaskClusterBox> clusterPaintedMaskComponents(
+    const std::uint8_t* maskAlpha8,
+    int width,
+    int height,
+    int mergeGapPx,
+    int maxMergedSpanPx)
+{
+    std::vector<MaskClusterBox> out;
+    if (!maskAlpha8 || width <= 0 || height <= 0) {
+        return out;
+    }
+
+    cv::Mat bin(height, width, CV_8UC1, cv::Scalar(0));
+    bool anyNonZero = false;
+    for (int y = 0; y < height; ++y) {
+        const std::uint8_t* srcRow = maskAlpha8 + static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+        std::uint8_t* dstRow = bin.ptr<std::uint8_t>(y);
+        for (int x = 0; x < width; ++x) {
+            if (srcRow[x] > 0) {
+                dstRow[x] = 255;
+                anyNonZero = true;
+            }
+        }
+    }
+    if (!anyNonZero) {
+        return out;
+    }
+
+    cv::Mat labels;
+    cv::Mat stats;
+    cv::Mat centroids;
+    const int numLabels = cv::connectedComponentsWithStats(bin, labels, stats, centroids, 8, CV_32S);
+    if (numLabels <= 1) {
+        return out;
+    }
+
+    struct RectBox {
+        int x0 = 0;
+        int y0 = 0;
+        int x1 = 0; // exclusive
+        int y1 = 0; // exclusive
+    };
+    std::vector<RectBox> boxes;
+    boxes.reserve(static_cast<std::size_t>(numLabels - 1));
+    for (int i = 1; i < numLabels; ++i) {
+        const int bx = stats.at<int>(i, cv::CC_STAT_LEFT);
+        const int by = stats.at<int>(i, cv::CC_STAT_TOP);
+        const int bw = stats.at<int>(i, cv::CC_STAT_WIDTH);
+        const int bh = stats.at<int>(i, cv::CC_STAT_HEIGHT);
+        if (bw > 0 && bh > 0) {
+            boxes.push_back(RectBox{bx, by, bx + bw, by + bh});
+        }
+    }
+    if (boxes.empty()) {
+        return out;
+    }
+
+    const int gap = std::max(0, mergeGapPx);
+    const int maxSpan = std::max(64, maxMergedSpanPx);
+
+    // 迭代贪心合并空间距离 <= mergeGapPx 且合并后跨度 <= maxMergedSpanPx 的邻近连通域
+    bool mergedAny = true;
+    while (mergedAny && boxes.size() > 1U) {
+        mergedAny = false;
+        for (std::size_t i = 0; i < boxes.size(); ++i) {
+            for (std::size_t j = i + 1U; j < boxes.size(); ++j) {
+                const RectBox& a = boxes[i];
+                const RectBox& b = boxes[j];
+                const int dx = std::max(0, std::max(a.x0 - b.x1, b.x0 - a.x1));
+                const int dy = std::max(0, std::max(a.y0 - b.y1, b.y0 - a.y1));
+                if (dx > gap || dy > gap) {
+                    continue;
+                }
+                const int ux0 = std::min(a.x0, b.x0);
+                const int uy0 = std::min(a.y0, b.y0);
+                const int ux1 = std::max(a.x1, b.x1);
+                const int uy1 = std::max(a.y1, b.y1);
+                if (std::max(ux1 - ux0, uy1 - uy0) > maxSpan) {
+                    continue;
+                }
+                boxes[i] = RectBox{ux0, uy0, ux1, uy1};
+                boxes.erase(boxes.begin() + static_cast<std::ptrdiff_t>(j));
+                mergedAny = true;
+                break;
+            }
+            if (mergedAny) {
+                break;
+            }
+        }
+    }
+
+    // 按从上到下（行带容差 64px）、从左到右排序，保证分块修复进度符合视觉阅读顺序
+    std::sort(boxes.begin(), boxes.end(), [](const RectBox& a, const RectBox& b) {
+        const int rowA = a.y0 / 64;
+        const int rowB = b.y0 / 64;
+        if (rowA != rowB) {
+            return rowA < rowB;
+        }
+        return a.x0 < b.x0;
+    });
+
+    out.reserve(boxes.size());
+    for (const RectBox& b : boxes) {
+        out.push_back(MaskClusterBox{b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0});
+    }
+    return out;
 }
 
 } // namespace yh::algo

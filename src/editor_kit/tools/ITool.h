@@ -42,6 +42,7 @@ public:
     virtual void onPointerRelease(const ToolContext& /*ctx*/, const QPointF& /*canvasPos*/, Qt::MouseButton /*btn*/, Qt::KeyboardModifiers /*mods*/) {}
     virtual void onDoubleClick(const ToolContext& /*ctx*/, const QPointF& /*canvasPos*/, Qt::MouseButton /*btn*/) {}
     virtual bool onKeyPress(const ToolContext& /*ctx*/, QKeyEvent* /*event*/) { return false; }
+    virtual bool onKeyRelease(const ToolContext& /*ctx*/, QKeyEvent* /*event*/) { return false; }
 
     virtual void paintOverlay(QPainter& /*painter*/, const ToolContext& /*ctx*/) const {}
     virtual bool suppressesMarchingAnts() const noexcept { return false; }

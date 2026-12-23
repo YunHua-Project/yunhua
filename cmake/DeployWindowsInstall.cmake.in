@@ -1,0 +1,124 @@
+# 在 `cmake --install` 阶段将 yunhua.exe 所需的 vcpkg DLL、ONNX Runtime 提供者与 Qt6 插件
+# 完整部署至目标安装目录，输出可直接分发或供 Inno Setup 打包的独立绿色目录。
+
+set(_yh_prefix "${CMAKE_INSTALL_PREFIX}")
+if(DEFINED ENV{DESTDIR} AND NOT "$ENV{DESTDIR}" STREQUAL "")
+    set(_yh_prefix "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}")
+endif()
+
+set(_yh_exe "${_yh_prefix}/yunhua.exe")
+if(NOT EXISTS "${_yh_exe}")
+    message(FATAL_ERROR "[yunhua-install] 未找到已安装的 ${_yh_exe}")
+endif()
+
+set(_yh_is_debug FALSE)
+if(CMAKE_INSTALL_CONFIG_NAME MATCHES "^[Dd][Ee][Bb][Uu][Gg]$")
+    set(_yh_is_debug TRUE)
+endif()
+
+set(_yh_vcpkg_exe "@_vcpkg_install_exe@")
+set(_yh_vcpkg_installed_dir "@_yh_vcpkg_installed_dir@")
+set(_yh_vcpkg_triplet "@_yh_vcpkg_triplet@")
+set(_yh_windeployqt_exe "@_windeployqt_install_exe@")
+
+if(_yh_is_debug)
+    set(_yh_vcpkg_bin_dir "${_yh_vcpkg_installed_dir}/${_yh_vcpkg_triplet}/debug/bin")
+else()
+    set(_yh_vcpkg_bin_dir "${_yh_vcpkg_installed_dir}/${_yh_vcpkg_triplet}/bin")
+endif()
+
+# 1) 使用 vcpkg z-applocal 精确收集 OpenCV、ONNX Runtime、libtiff 及其传递依赖 DLL
+if(_yh_vcpkg_exe AND EXISTS "${_yh_vcpkg_exe}" AND EXISTS "${_yh_vcpkg_bin_dir}")
+    message(STATUS "[yunhua-install] Deploying vcpkg runtime DLLs from ${_yh_vcpkg_bin_dir} ...")
+    execute_process(
+        COMMAND "${_yh_vcpkg_exe}" z-applocal
+            "--target-binary=${_yh_exe}"
+            "--installed-bin-dir=${_yh_vcpkg_bin_dir}"
+        RESULT_VARIABLE _vcpkg_rc
+    )
+    if(NOT _vcpkg_rc EQUAL 0)
+        message(FATAL_ERROR "[yunhua-install] vcpkg z-applocal 失败（退出码 ${_vcpkg_rc}）")
+    endif()
+
+    # ONNX Runtime 动态加载的共享提供者 DLL（若存在则随同部署）
+    if(EXISTS "${_yh_prefix}/onnxruntime.dll"
+       AND EXISTS "${_yh_vcpkg_bin_dir}/onnxruntime_providers_shared.dll")
+        file(COPY "${_yh_vcpkg_bin_dir}/onnxruntime_providers_shared.dll"
+            DESTINATION "${_yh_prefix}"
+        )
+    endif()
+else()
+    message(WARNING "[yunhua-install] 未定位到 vcpkg 或 ${_yh_vcpkg_bin_dir}，跳过 vcpkg DLL 自动收集")
+endif()
+
+# 2) 使用 windeployqt 部署 Qt6 DLL、platforms、imageformats、styles、tls(qschannel) 与 dxcompiler/dxil
+if(_yh_windeployqt_exe AND EXISTS "${_yh_windeployqt_exe}")
+    if(_yh_is_debug)
+        set(_qt_mode_flag "--debug")
+    else()
+        set(_qt_mode_flag "--release")
+    endif()
+    message(STATUS "[yunhua-install] Deploying Qt6 runtime (${_qt_mode_flag}) via ${_yh_windeployqt_exe} ...")
+    execute_process(
+        COMMAND "${_yh_windeployqt_exe}"
+            "${_qt_mode_flag}"
+            --no-translations
+            --no-compiler-runtime
+            --no-system-d3d-compiler
+            --no-opengl-sw
+            --dir "${_yh_prefix}"
+            "${_yh_exe}"
+        RESULT_VARIABLE _qt_rc
+    )
+    if(NOT _qt_rc EQUAL 0)
+        message(FATAL_ERROR "[yunhua-install] windeployqt 失败（退出码 ${_qt_rc}）")
+    endif()
+else()
+    message(FATAL_ERROR "[yunhua-install] 未找到 windeployqt.exe，无法部署 Qt6 运行时")
+endif()
+
+# 3) 修正可能继承的 Low Mandatory Integrity Level
+if(EXISTS "@CMAKE_SOURCE_DIR@/cmake/EnsureMediumIntegrity.cmake")
+    set(TARGET_FILE "${_yh_exe}")
+    include("@CMAKE_SOURCE_DIR@/cmake/EnsureMediumIntegrity.cmake")
+endif()
+
+# 4) 关键运行时产物完整性校验
+set(_yh_required_files "")
+if(_yh_is_debug)
+    list(APPEND _yh_required_files
+        "Qt6Cored.dll"
+        "Qt6Widgetsd.dll"
+        "Qt6Networkd.dll"
+        "platforms/qwindowsd.dll"
+        "tls/qschannelbackendd.dll"
+    )
+else()
+    list(APPEND _yh_required_files
+        "Qt6Core.dll"
+        "Qt6Widgets.dll"
+        "Qt6Network.dll"
+        "platforms/qwindows.dll"
+        "tls/qschannelbackend.dll"
+        "onnxruntime.dll"
+        "opencv_core4.dll"
+        "tiff.dll"
+    )
+endif()
+if(EXISTS "@CMAKE_SOURCE_DIR@/resources/models/ch_PP-OCRv5_mobile_det.onnx")
+    list(APPEND _yh_required_files
+        "models/ch_PP-OCRv5_mobile_det.onnx"
+        "models/flattener/dewarp.onnx"
+        "models/flattener/gate.onnx"
+        "models/flattener/orient.onnx"
+        "models/flattener/manifest.json"
+    )
+endif()
+
+foreach(_rel IN LISTS _yh_required_files)
+    if(NOT EXISTS "${_yh_prefix}/${_rel}")
+        message(FATAL_ERROR "[yunhua-install] 缺失关键发布文件：${_yh_prefix}/${_rel}")
+    endif()
+endforeach()
+
+message(STATUS "[yunhua-install] 发布目录校验通过：${_yh_prefix}")

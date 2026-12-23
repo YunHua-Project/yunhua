@@ -3,6 +3,7 @@
 #include "algo/BlendMode.h"
 
 #include <cstdint>
+#include <vector>
 
 namespace yh::algo {
 
@@ -59,6 +60,24 @@ bool alignAiRestoredRoi(
     std::uint8_t* alignedOutRgba8Premul,
     double* outShiftX = nullptr,
     double* outShiftY = nullptr);
+
+struct MaskClusterBox {
+    int x = 0;
+    int y = 0;
+    int width = 0;
+    int height = 0;
+};
+
+// 对涂抹蒙版执行连通域分析与空间邻近聚类（用于 1GB 大图多处分散涂抹自动分块修复）：
+// - 先通过 OpenCV connectedComponentsWithStats 找出所有独立涂抹连通域；
+// - 将间距 <= mergeGapPx 且合并后主跨度 <= maxMergedSpanPx 的邻近连通域聚为一块；
+// - 返回按从上到下、从左到右排序的各分块包围盒（相对于 maskAlpha8 左上角）。
+std::vector<MaskClusterBox> clusterPaintedMaskComponents(
+    const std::uint8_t* maskAlpha8,
+    int width,
+    int height,
+    int mergeGapPx = 220,
+    int maxMergedSpanPx = 1200);
 
 // 将在线 AI 模型返回的修复结果图无缝融合至目标图层（支持新图层非破坏性输出与当前图层直接融合）：
 // - origContextRgba8Premul: 发送给 AI 前的原始上下文 ROI（用于边缘低频光影/白平衡自动对齐）

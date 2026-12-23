@@ -575,6 +575,15 @@ void RhiCanvasSurface::keyReleaseEvent(QKeyEvent* event)
     if (event->key() == Qt::Key_Alt && !event->isAutoRepeat()) {
         requestOverlayRedraw();
     }
+    if (m_toolManager) {
+        if (ITool* tool = m_toolManager->activeTool()) {
+            if (tool->onKeyRelease(m_toolManager->context(), event)) {
+                requestOverlayRedraw();
+                event->accept();
+                return;
+            }
+        }
+    }
     QRhiWidget::keyReleaseEvent(event);
 }
 

@@ -25,7 +25,7 @@ QString normalizeSeedreamSizeString(const QSize& requestedSize)
     constexpr std::int64_t kMinPixels = 921600LL;
     constexpr std::int64_t kMaxPixels = 8294400LL;
     constexpr double kTargetMinPixels = 1048576.0; // 1024 * 1024
-    constexpr double kTargetMaxPixels = 4194304.0; // 2048 * 2048
+    constexpr double kTargetMaxPixels = 8294400.0; // 2880 * 2880 (3K)
 
     double w = static_cast<double>(std::max(1, requestedSize.width()));
     double h = static_cast<double>(std::max(1, requestedSize.height()));
@@ -33,7 +33,9 @@ QString normalizeSeedreamSizeString(const QSize& requestedSize)
     const std::int64_t rawArea = static_cast<std::int64_t>(requestedSize.width())
         * static_cast<std::int64_t>(requestedSize.height());
 
-    if (rawArea >= kMinPixels && rawArea <= kMaxPixels && ratio >= (1.0 / 16.0) && ratio <= 16.0) {
+    if (rawArea >= kMinPixels && rawArea <= kMaxPixels
+        && ratio >= (1.0 / 16.0) && ratio <= 16.0
+        && (requestedSize.width() % 16) == 0 && (requestedSize.height() % 16) == 0) {
         return QStringLiteral("%1x%2").arg(requestedSize.width()).arg(requestedSize.height());
     }
 

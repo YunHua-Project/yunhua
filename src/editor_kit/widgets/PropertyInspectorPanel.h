@@ -17,6 +17,7 @@ class QComboBox;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QPlainTextEdit;
 class QProgressBar;
 class QPushButton;
 class QRadioButton;
@@ -99,8 +100,10 @@ signals:
     void lassoTransformResetRequested();
     void lassoTransformCancelRequested();
     void colorRangeRequested();
+    void aiAnalyzePromptRequested();
     void aiRestoreTriggered();
     void aiRestoreCancelRequested();
+    void aiCompareOriginalChanged(bool active);
     void aiSettingsRequested();
     void autoColorOptionsChanged(const yh::algo::AutoColorCalibrationOptions& options);
     void autoColorReferenceImageRequested();
@@ -239,17 +242,28 @@ private:
 
     // AI 自动修复属性控件
     QLabel* m_aiModelStatusLabel = nullptr;
+    QPushButton* m_aiBoxModeBtn = nullptr;
     QPushButton* m_aiPaintModeBtn = nullptr;
     QPushButton* m_aiEraseModeBtn = nullptr;
+    QWidget* m_aiBrushControlsWidget = nullptr;
     QSlider* m_aiBrushSizeSlider = nullptr;
     QLabel* m_aiBrushSizeValueLabel = nullptr;
     QPushButton* m_aiLoadSelBtn = nullptr;
+    QPushButton* m_aiRestoreLastBtn = nullptr;
     QPushButton* m_aiClearMaskBtn = nullptr;
-    QLineEdit* m_aiPromptEdit = nullptr;
+    QComboBox* m_aiIntentCombo = nullptr;
+    QPushButton* m_aiAnalyzePromptBtn = nullptr;
+    QPlainTextEdit* m_aiPromptEdit = nullptr;
     QComboBox* m_aiOutputModeCombo = nullptr;
     QCheckBox* m_aiSeamlessColorCheck = nullptr;
+    QSlider* m_aiFeatherSlider = nullptr;
+    QLabel* m_aiFeatherValueLabel = nullptr;
+    QSlider* m_aiOpacitySlider = nullptr;
+    QLabel* m_aiOpacityValueLabel = nullptr;
     QPushButton* m_aiRunBtn = nullptr;
     QPushButton* m_aiCancelBtn = nullptr;
+    QPushButton* m_aiCompareBtn = nullptr;
+    QPushButton* m_aiEraseResultBtn = nullptr;
     QProgressBar* m_aiProgressBar = nullptr;
     QLabel* m_aiStatusLabel = nullptr;
     bool m_syncingAi = false;
