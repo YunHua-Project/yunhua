@@ -9,10 +9,12 @@
 #include "editor_kit/canvas/RhiCanvasSurface.h"
 #include "editor_kit/canvas/ViewportHudWidget.h"
 #include "editor_kit/canvas/ViewportTransform.h"
+#include "editor_kit/tools/AiMattingTool.h"
 #include "editor_kit/tools/AiRestoreTool.h"
 #include "editor_kit/tools/AutoColorTool.h"
 #include "editor_kit/tools/CloneStampTool.h"
 #include "editor_kit/tools/CropTool.h"
+#include "editor_kit/tools/HdRestoreTool.h"
 #include "editor_kit/tools/LassoTool.h"
 #include "editor_kit/tools/MoveTool.h"
 #include "editor_kit/tools/SpotHealingTool.h"
@@ -88,6 +90,8 @@ private slots:
     void cloneStampToolSourceAlignedShortcutsAndUiWorkflow();
     void spotHealingToolModesShortcutsAndUiWorkflow();
     void aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusionWorkflow();
+    void aiMattingInteractiveBoxPointRefineBrushAndOutputUiWorkflow();
+    void hdRestoreFullUpscaleViewportCurtainCompareAndEraseUndoUiWorkflow();
     void autoColorCalibrationToolUiWorkflow();
     void colorGradingToolRenamedPanelWidgetsAndBakeUiWorkflow();
     void projectSaveSaveAsAndReopenUiWorkflow();
@@ -196,6 +200,9 @@ void TestAppWorkspaces::paintingRestoreUiAndInteractions()
 
     auto* aiBtn = painting->findChild<QPushButton*>(QStringLiteral("aiRestoreToolButton"));
     QVERIFY(aiBtn != nullptr);
+    QCOMPARE(aiBtn->text(), QStringLiteral("自动修复"));
+    QCOMPARE(yh::editor::toolDisplayName(yh::editor::ToolId::AiAutoRestore), QStringLiteral("自动修复"));
+    QCOMPARE(yh::editor::toolDisplayName(yh::editor::ToolId::AiMatting), QStringLiteral("智能抠图"));
     QTest::mouseClick(aiBtn, Qt::LeftButton);
     QCOMPARE(painting->toolManager()->activeToolId(), yh::editor::ToolId::AiAutoRestore);
     QCOMPARE(painting->propertyInspector()->activeTool(), yh::editor::ToolId::AiAutoRestore);
@@ -1330,6 +1337,9 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     // 1. 点击「AI 自动修复」工具按钮并校验重构后的第一阶段属性面板布局与默认框选模式
     auto* aiBtn = painting->findChild<QPushButton*>(QStringLiteral("aiRestoreToolButton"));
     QVERIFY(aiBtn != nullptr);
+    QCOMPARE(aiBtn->text(), QStringLiteral("自动修复"));
+    QCOMPARE(yh::editor::toolDisplayName(yh::editor::ToolId::AiAutoRestore), QStringLiteral("自动修复"));
+    QCOMPARE(yh::editor::toolDisplayName(yh::editor::ToolId::AiMatting), QStringLiteral("智能抠图"));
     QTest::mouseClick(aiBtn, Qt::LeftButton);
     QCOMPARE(painting->toolManager()->activeToolId(), yh::editor::ToolId::AiAutoRestore);
 
@@ -1555,6 +1565,350 @@ void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusio
     // 单步撤销同时撤回两处分块的新建修复层
     doc->history()->undo();
     QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
+}
+
+void TestAppWorkspaces::aiMattingInteractiveBoxPointRefineBrushAndOutputUiWorkflow()
+{
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+
+    auto* painting = shell.paintingWorkspace();
+    auto* doc = painting->document();
+    auto* inspector = painting->propertyInspector();
+
+    // 构造 320x240 古画前景测试图：米黄绢底 + 中央深蓝印盒/器物
+    constexpr int w = 320;
+    constexpr int h = 240;
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(w) * h * 4U, 255);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4U;
+            const double d = std::hypot(x - 160.0, y - 120.0);
+            if (d <= 48.0) {
+                pixels[idx + 0] = 36;
+                pixels[idx + 1] = 74;
+                pixels[idx + 2] = 148;
+            } else {
+                pixels[idx + 0] = 228;
+                pixels[idx + 1] = 212;
+                pixels[idx + 2] = 176;
+            }
+            pixels[idx + 3] = 255;
+        }
+    }
+    doc->loadFromRasterPixels(QSize(w, h), QStringLiteral("青花器物图"), QString(), pixels.data(), w * 4);
+    const auto* baseRaster = static_cast<const yh::doc::RasterLayer*>(doc->activeLayer().get());
+
+    // 点击右侧工具栏「AI 智能抠图」按钮
+    auto* mattingToolBtn = painting->findChild<QPushButton*>(QStringLiteral("aiMattingToolButton"));
+    QVERIFY(mattingToolBtn != nullptr);
+    QCOMPARE(mattingToolBtn->text(), QStringLiteral("智能抠图"));
+    mattingToolBtn->click();
+    QCOMPARE(painting->toolManager()->activeToolId(), yh::editor::ToolId::AiMatting);
+
+    auto* mattingTool = dynamic_cast<yh::editor::AiMattingTool*>(
+        painting->toolManager()->tool(yh::editor::ToolId::AiMatting));
+    QVERIFY(mattingTool != nullptr);
+
+    auto* modelLbl = inspector->findChild<QLabel*>(QStringLiteral("aiMattingModelStatusLabel"));
+    auto* keepBrushBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiMattingKeepBrushButton"));
+    auto* eraseBrushBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiMattingEraseBrushButton"));
+    auto* clearBrushBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiMattingClearBrushButton"));
+    auto* compareBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiMattingCompareButton"));
+    auto* previewCombo = inspector->findChild<QComboBox*>(QStringLiteral("aiMattingPreviewModeCombo"));
+    auto* outputCombo = inspector->findChild<QComboBox*>(QStringLiteral("aiMattingOutputModeCombo"));
+    auto* applyBtn = inspector->findChild<QPushButton*>(QStringLiteral("aiMattingApplyButton"));
+    QVERIFY(modelLbl && keepBrushBtn && eraseBrushBtn && clearBrushBtn && compareBtn && previewCombo && outputCombo && applyBtn);
+    QVERIFY2(modelLbl->text().contains(QStringLiteral("已就绪")), qPrintable(modelLbl->text()));
+
+    // 1. 拖拽框选中央青花器物 -> 后台 EdgeSAM 3x 编码+解码+引导精修
+    const yh::editor::ToolContext ctx = painting->toolManager()->context();
+    mattingTool->onPointerPress(ctx, QPointF(106.0, 66.0), Qt::LeftButton, Qt::NoModifier);
+    mattingTool->onPointerMove(ctx, QPointF(214.0, 174.0), Qt::LeftButton, Qt::NoModifier);
+    mattingTool->onPointerRelease(ctx, QPointF(214.0, 174.0), Qt::LeftButton, Qt::NoModifier);
+
+    QTRY_VERIFY_WITH_TIMEOUT(!painting->isAiMattingBusy() && mattingTool->hasPreviewMatte(), 15000);
+    QVERIFY(applyBtn->isEnabled());
+    QVERIFY(keepBrushBtn->isEnabled());
+    QVERIFY(eraseBrushBtn->isEnabled());
+    QVERIFY(compareBtn->isEnabled());
+
+    // 2. 验证 4 种预览背景切换 + 按住 \ 键对比原图
+    previewCombo->setCurrentIndex(1); // 透明棋盘格
+    QCOMPARE(mattingTool->previewMode(), yh::algo::MattingPreviewMode::Checkerboard);
+    previewCombo->setCurrentIndex(3); // 纯黑底
+    QCOMPARE(mattingTool->previewMode(), yh::algo::MattingPreviewMode::BlackBg);
+    previewCombo->setCurrentIndex(0); // 红膜叠加
+
+    QKeyEvent cmpPress(QEvent::KeyPress, Qt::Key_Backslash, Qt::NoModifier);
+    QVERIFY(mattingTool->onKeyPress(ctx, &cmpPress));
+    QVERIFY(mattingTool->isComparingOriginal());
+    QKeyEvent cmpRelease(QEvent::KeyRelease, Qt::Key_Backslash, Qt::NoModifier);
+    QVERIFY(mattingTool->onKeyRelease(ctx, &cmpRelease));
+    QVERIFY(!mattingTool->isComparingOriginal());
+
+    // 3. 验证保留/擦除画笔人工微调与一键清除修补
+    keepBrushBtn->click();
+    QCOMPARE(mattingTool->interactionMode(), yh::editor::AiMattingInteractionMode::KeepBrush);
+    mattingTool->onPointerPress(ctx, QPointF(160.0, 120.0), Qt::LeftButton, Qt::NoModifier);
+    mattingTool->onPointerRelease(ctx, QPointF(160.0, 120.0), Qt::LeftButton, Qt::NoModifier);
+    QVERIFY(mattingTool->hasManualBrushEdits());
+    QVERIFY(clearBrushBtn->isEnabled());
+    clearBrushBtn->click();
+    QVERIFY(!mattingTool->hasManualBrushEdits());
+
+    // 4. 应用输出为新建非破坏性透明图层 -> 验证中心前景不透明、背景角落全透明、原底图丝毫未损、支持单步撤销
+    outputCombo->setCurrentIndex(0);
+    applyBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !painting->isAiMattingBusy() && doc->activeGroup()->children().size() == 2,
+        10000);
+
+    const auto* cutoutLayer = static_cast<const yh::doc::RasterLayer*>(doc->activeLayer().get());
+    QCOMPARE(cutoutLayer->name(), QStringLiteral("智能抠图"));
+    std::uint8_t fgPx[4] = {}, bgPx[4] = {}, baseBgPx[4] = {};
+    cutoutLayer->paintDeviceForRead()->readRect(QRect(160, 120, 1, 1), fgPx, 4);
+    cutoutLayer->paintDeviceForRead()->readRect(QRect(12, 12, 1, 1), bgPx, 4);
+    baseRaster->paintDeviceForRead()->readRect(QRect(12, 12, 1, 1), baseBgPx, 4);
+    QVERIFY2(fgPx[3] >= 220, qPrintable(QStringLiteral("Expected foreground alpha >=220, got %1").arg(fgPx[3])));
+    QCOMPARE(bgPx[3], static_cast<std::uint8_t>(0));
+    QCOMPARE(baseBgPx[3], static_cast<std::uint8_t>(255)); // 底图未破坏
+
+    // 单步撤销移除抠图新建图层
+    doc->history()->undo();
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
+}
+
+void TestAppWorkspaces::hdRestoreFullUpscaleViewportCurtainCompareAndEraseUndoUiWorkflow()
+{
+    // 启动本地 Mock 火山方舟 VL + Seedream 5.5 HTTP 服务
+    QTcpServer mockServer;
+    QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
+    const quint16 port = mockServer.serverPort();
+
+    QImage hdReplyImg(640, 480, QImage::Format_RGB888);
+    hdReplyImg.fill(QColor(214, 198, 162));
+    {
+        QPainter p(&hdReplyImg);
+        p.setPen(QPen(QColor(26, 24, 22), 4));
+        p.drawEllipse(QPoint(320, 240), 110, 110);
+    }
+    QByteArray hdReplyPng;
+    {
+        QBuffer buf(&hdReplyPng);
+        buf.open(QIODevice::WriteOnly);
+        QVERIFY(hdReplyImg.save(&buf, "PNG"));
+    }
+
+    int vlPostCount = 0;
+    int seedreamPostCount = 0;
+    QString capturedVlSystemPrompt;
+    QJsonObject capturedSeedreamJson;
+
+    QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
+        while (QTcpSocket* sock = mockServer.nextPendingConnection()) {
+            auto buffer = std::make_shared<QByteArray>();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buffer, port, &hdReplyPng,
+                                                                  &vlPostCount, &seedreamPostCount,
+                                                                  &capturedVlSystemPrompt, &capturedSeedreamJson]() {
+                buffer->append(sock->readAll());
+                const int headerEnd = buffer->indexOf("\r\n\r\n");
+                if (headerEnd < 0) {
+                    return;
+                }
+                const QByteArray headerPart = buffer->left(headerEnd);
+                const QList<QByteArray> lines = headerPart.split('\n');
+                if (lines.isEmpty()) {
+                    return;
+                }
+                const QList<QByteArray> reqLine = lines.first().trimmed().split(' ');
+                if (reqLine.size() < 2) {
+                    return;
+                }
+                const QByteArray method = reqLine[0];
+                const QByteArray targetPath = reqLine[1];
+
+                int contentLen = 0;
+                for (int i = 1; i < lines.size(); ++i) {
+                    const QByteArray line = lines[i].trimmed();
+                    if (line.toLower().startsWith("content-length:")) {
+                        contentLen = line.mid(15).trimmed().toInt();
+                    }
+                }
+                const int bodyStart = headerEnd + 4;
+                if (buffer->size() < bodyStart + contentLen) {
+                    return;
+                }
+                const QByteArray body = buffer->mid(bodyStart, contentLen);
+
+                if (method == "POST" && targetPath == "/api/v3/chat/completions") {
+                    ++vlPostCount;
+                    const QJsonObject reqObj = QJsonDocument::fromJson(body).object();
+                    const QJsonArray msgs = reqObj.value(QStringLiteral("messages")).toArray();
+                    if (!msgs.isEmpty()) {
+                        capturedVlSystemPrompt = msgs[0].toObject().value(QStringLiteral("content")).toString();
+                    }
+                    const QByteArray respBody = QByteArrayLiteral(
+                        R"({"choices":[{"message":{"content":"对这幅书画执行超高清提清修复：去除失焦模糊与压缩噪点，清晰锐化墨线与宣纸纤维肌理，严格保护题跋与印章原样不变。"}}]})");
+                    const QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + QByteArray::number(respBody.size()) + "\r\nConnection: close\r\n\r\n" + respBody;
+                    sock->write(resp);
+                    sock->disconnectFromHost();
+                } else if (method == "POST" && targetPath == "/api/v3/images/generations") {
+                    ++seedreamPostCount;
+                    capturedSeedreamJson = QJsonDocument::fromJson(body).object();
+                    const QByteArray respBody = QStringLiteral(R"({"data":[{"url":"http://127.0.0.1:%1/hd.png"}]})")
+                                                    .arg(port)
+                                                    .toUtf8();
+                    const QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + QByteArray::number(respBody.size()) + "\r\nConnection: close\r\n\r\n" + respBody;
+                    sock->write(resp);
+                    sock->disconnectFromHost();
+                } else if (method == "GET" && targetPath == "/hd.png") {
+                    const QByteArray resp = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: "
+                        + QByteArray::number(hdReplyPng.size()) + "\r\nConnection: close\r\n\r\n" + hdReplyPng;
+                    sock->write(resp);
+                    sock->disconnectFromHost();
+                }
+            });
+        }
+    });
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+
+    auto* painting = shell.paintingWorkspace();
+    auto* doc = painting->document();
+    auto* inspector = painting->propertyInspector();
+
+    // 配置本地 Mock 火山方舟端点
+    yh::ai::AiRestorePromptConfig pCfg = painting->aiPromptProvider()->config();
+    pCfg.endpointUrl = QStringLiteral("http://127.0.0.1:%1/api/v3/chat/completions").arg(port);
+    pCfg.apiKey = QStringLiteral("test-hd-key");
+    painting->aiPromptProvider()->setConfig(pCfg);
+
+    yh::ai::AiEndpointConfig eCfg = painting->aiProvider()->config();
+    eCfg.endpointUrl = QStringLiteral("http://127.0.0.1:%1/api/v3/images/generations").arg(port);
+    eCfg.apiKey = QStringLiteral("test-hd-key");
+    painting->aiProvider()->setConfig(eCfg);
+
+    // 验证「高清修复」按钮与菜单项均已就绪
+    auto* hdBtn = painting->findChild<QPushButton*>(QStringLiteral("hdRestoreToolButton"));
+    QVERIFY(hdBtn != nullptr);
+    QCOMPARE(hdBtn->text(), QStringLiteral("高清修复"));
+    QCOMPARE(yh::editor::toolDisplayName(yh::editor::ToolId::HdRestore), QStringLiteral("高清修复"));
+    QVERIFY(shell.menuBar()->findChild<QAction*>(QStringLiteral("hdRestoreMenuAction")) != nullptr);
+
+    // 加载 400x300 低清书画图
+    constexpr int w = 400;
+    constexpr int h = 300;
+    std::vector<std::uint8_t> pixels(static_cast<std::size_t>(w) * h * 4U, 255);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4U;
+            const bool ring = std::fabs(std::hypot(x - 200.0, y - 150.0) - 68.0) <= 3.0;
+            pixels[idx + 0] = ring ? 40 : 216;
+            pixels[idx + 1] = ring ? 38 : 200;
+            pixels[idx + 2] = ring ? 36 : 164;
+            pixels[idx + 3] = 255;
+        }
+    }
+    doc->loadFromRasterPixels(QSize(w, h), QStringLiteral("低清翻拍古画"), QString(), pixels.data(), w * 4);
+
+    hdBtn->click();
+    QCOMPARE(painting->toolManager()->activeToolId(), yh::editor::ToolId::HdRestore);
+    auto* hdTool = dynamic_cast<yh::editor::HdRestoreTool*>(
+        painting->toolManager()->tool(yh::editor::ToolId::HdRestore));
+    QVERIFY(hdTool != nullptr);
+
+    auto* scopeCombo = inspector->findChild<QComboBox*>(QStringLiteral("hdScopeCombo"));
+    auto* resCombo = inspector->findChild<QComboBox*>(QStringLiteral("hdResolutionCombo"));
+    auto* upscaleChk = inspector->findChild<QCheckBox*>(QStringLiteral("hdUpscaleCanvasCheck"));
+    auto* useVlChk = inspector->findChild<QCheckBox*>(QStringLiteral("hdUseVlCheck"));
+    auto* runBtn = inspector->findChild<QPushButton*>(QStringLiteral("hdRunRestoreButton"));
+    auto* curtainBtn = inspector->findChild<QPushButton*>(QStringLiteral("hdCurtainButton"));
+    auto* compareBtn = inspector->findChild<QPushButton*>(QStringLiteral("hdCompareOriginalButton"));
+    auto* eraseBtn = inspector->findChild<QPushButton*>(QStringLiteral("hdEraseResultButton"));
+    auto* strengthSlider = inspector->findChild<QSlider*>(QStringLiteral("hdStrengthSlider"));
+    QVERIFY(scopeCombo && resCombo && upscaleChk && useVlChk && runBtn && curtainBtn && compareBtn && eraseBtn && strengthSlider);
+
+    // 校验默认清晰度规格为「原尺寸精修」
+    QCOMPARE(resCombo->currentIndex(), 0);
+    QCOMPARE(hdTool->resolutionPreset(), yh::ai::HdRestoreResolutionPreset::Original);
+
+    // 1. 场景 A：整幅画面 + 2K 高清 + 同步超分放大画布 + VL 诊断
+    scopeCombo->setCurrentIndex(0);
+    resCombo->setCurrentIndex(1); // 2K 高清 (~2352x1760)
+    upscaleChk->setChecked(true);
+    useVlChk->setChecked(true);
+    runBtn->click();
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        vlPostCount == 1 && seedreamPostCount == 1
+            && !painting->isHdRestoreBusy()
+            && doc->activeGroup()->children().size() == 2,
+        10000);
+
+    // 验证 VL 使用了书画高清防乱码系统词、Seedream 请求为 2K 16倍数、画布已同步超分放大且自动开启卷帘对比
+    QVERIFY(capturedVlSystemPrompt.contains(QStringLiteral("高清")));
+    QVERIFY(capturedVlSystemPrompt.contains(QStringLiteral("题跋")));
+    QCOMPARE(capturedSeedreamJson.value(QStringLiteral("watermark")).toBool(true), false);
+    QVERIFY(doc->canvasSize().width() >= 2000 && doc->canvasSize().height() >= 1500);
+    QVERIFY(hdTool->hasResultLayer());
+    QVERIFY(hdTool->isCurtainEnabled());
+    QVERIFY(curtainBtn->isChecked());
+    QVERIFY(compareBtn->isEnabled());
+    QVERIFY(eraseBtn->isEnabled());
+
+    // 验证按住 \ 键零撤销栈污染对比原图
+    const auto* hdLayer = static_cast<const yh::doc::RasterLayer*>(doc->activeLayer().get());
+    const auto histBeforeCmp = doc->history()->count();
+    const yh::editor::ToolContext ctx = painting->toolManager()->context();
+    QKeyEvent cmpPress(QEvent::KeyPress, Qt::Key_Backslash, Qt::NoModifier);
+    QVERIFY(hdTool->onKeyPress(ctx, &cmpPress));
+    QVERIFY(!hdLayer->isVisible());
+    QCOMPARE(doc->history()->count(), histBeforeCmp);
+    QKeyEvent cmpRelease(QEvent::KeyRelease, Qt::Key_Backslash, Qt::NoModifier);
+    QVERIFY(hdTool->onKeyRelease(ctx, &cmpRelease));
+    QVERIFY(hdLayer->isVisible());
+
+    // 验证「擦回原画」在高清层局部擦透并支持单步撤销
+    eraseBtn->click();
+    QVERIFY(!hdTool->isCurtainEnabled());
+    QCOMPARE(hdTool->interactionMode(), yh::editor::HdRestoreInteractionMode::EraseResult);
+    const QPointF midCanvas(doc->canvasSize().width() * 0.5, doc->canvasSize().height() * 0.5);
+    hdTool->onPointerPress(ctx, midCanvas, Qt::LeftButton, Qt::NoModifier);
+    hdTool->onPointerRelease(ctx, midCanvas, Qt::LeftButton, Qt::NoModifier);
+    std::uint8_t erasedPx[4] = {};
+    hdLayer->paintDeviceForRead()->readRect(
+        QRect(static_cast<int>(midCanvas.x()), static_cast<int>(midCanvas.y()), 1, 1), erasedPx, 4);
+    QCOMPARE(erasedPx[3], static_cast<std::uint8_t>(0));
+    doc->history()->undo(); // 撤销局部擦回
+
+    // 单步撤销高清超分恢复原 400x300 画布与单图层
+    doc->history()->undo();
+    QCOMPARE(doc->canvasSize(), QSize(w, h));
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
+    QVERIFY(!hdTool->hasResultLayer());
+
+    // 2. 场景 B：「仅当前视口」模式 + 关闭 VL（预设直发）-> 保持原画布尺寸，仅新增视口高清层
+    scopeCombo->setCurrentIndex(1); // 仅当前视口
+    QVERIFY(!upscaleChk->isEnabled());
+    useVlChk->setChecked(false);
+    hdTool->setCustomPrompt(QString());
+    runBtn->click();
+
+    QTRY_VERIFY_WITH_TIMEOUT(
+        seedreamPostCount == 2 && !painting->isHdRestoreBusy()
+            && doc->activeGroup()->children().size() == 2,
+        10000);
+    QCOMPARE(vlPostCount, 1); // 关闭 VL 时未额外调用 VL 接口
+    QCOMPARE(doc->canvasSize(), QSize(w, h));
+    QVERIFY(doc->activeLayer()->name().contains(QStringLiteral("视口")));
 }
 
 void TestAppWorkspaces::autoColorCalibrationToolUiWorkflow()

@@ -114,6 +114,12 @@ if(EXISTS "@CMAKE_SOURCE_DIR@/resources/models/ch_PP-OCRv5_mobile_det.onnx")
         "models/flattener/manifest.json"
     )
 endif()
+if(EXISTS "@CMAKE_SOURCE_DIR@/resources/models/matting/edge_sam_3x_encoder.onnx")
+    list(APPEND _yh_required_files
+        "models/matting/edge_sam_3x_encoder.onnx"
+        "models/matting/edge_sam_3x_decoder.onnx"
+    )
+endif()
 
 foreach(_rel IN LISTS _yh_required_files)
     if(NOT EXISTS "${_yh_prefix}/${_rel}")

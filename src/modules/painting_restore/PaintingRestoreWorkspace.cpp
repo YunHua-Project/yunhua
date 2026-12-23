@@ -2,17 +2,23 @@
 
 #include "ai/OnlineApiRestorationProvider.h"
 #include "ai/OnlineApiRestorePromptProvider.h"
+#include "algo/HdRestoreOps.h"
 #include "algo/HealingOps.h"
+#include "algo/matting/AiMattingRuntime.h"
+#include "algo/matting/AlphaMattingOps.h"
 #include "core/AppSettings.h"
 #include "core/PaintDevice.h"
 #include "document/Document.h"
 #include "editor_kit/ColorService.h"
 #include "editor_kit/canvas/CanvasViewport.h"
+#include "editor_kit/canvas/ViewportTransform.h"
+#include "editor_kit/tools/AiMattingTool.h"
 #include "editor_kit/tools/AiRestoreTool.h"
 #include "editor_kit/tools/AutoColorTool.h"
 #include "editor_kit/tools/BuiltinTools.h"
 #include "editor_kit/tools/CloneStampTool.h"
 #include "editor_kit/tools/CropTool.h"
+#include "editor_kit/tools/HdRestoreTool.h"
 #include "editor_kit/tools/LassoTool.h"
 #include "editor_kit/tools/MoveTool.h"
 #include "editor_kit/tools/SpotHealingTool.h"
@@ -839,6 +845,34 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
         connect(autoColorTool, &editor::AutoColorTool::overlayUpdated, m_canvasViewport, &editor::CanvasViewport::requestOverlayRedraw);
     }
 
+    if (auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting))) {
+        m_inspector->setAiMattingTool(mattingTool);
+        connect(mattingTool, &editor::AiMattingTool::overlayUpdated,
+                m_canvasViewport, &editor::CanvasViewport::requestOverlayRedraw);
+        connect(mattingTool, &editor::AiMattingTool::promptsChanged,
+                this, &PaintingRestoreWorkspace::onAiMattingPromptsChanged);
+        connect(mattingTool, &editor::AiMattingTool::refineParamsChanged,
+                this, &PaintingRestoreWorkspace::onAiMattingRefineChanged);
+        connect(mattingTool, &editor::AiMattingTool::manualBrushEdited,
+                this, &PaintingRestoreWorkspace::onAiMattingRefineChanged);
+        connect(mattingTool, &editor::AiMattingTool::applyRequested,
+                this, &PaintingRestoreWorkspace::onApplyAiMatting);
+        connect(mattingTool, &editor::AiMattingTool::cancelRequested,
+                this, &PaintingRestoreWorkspace::onCancelAiMatting);
+    }
+
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        m_inspector->setHdRestoreTool(hdTool);
+        connect(hdTool, &editor::HdRestoreTool::overlayUpdated,
+                m_canvasViewport, &editor::CanvasViewport::requestOverlayRedraw);
+        connect(hdTool, &editor::HdRestoreTool::executeRequested,
+                this, &PaintingRestoreWorkspace::onExecuteHdRestore);
+        connect(hdTool, &editor::HdRestoreTool::cancelRequested,
+                this, &PaintingRestoreWorkspace::onCancelHdRestore);
+        connect(hdTool, &editor::HdRestoreTool::compareOriginalChanged,
+                this, &PaintingRestoreWorkspace::onHdCompareOriginalChanged);
+    }
+
     connect(m_canvasViewport, &editor::CanvasViewport::imageFileDropped, this, [this](const QString& path) {
         QString err;
         if (QFileInfo(path).suffix().compare(QStringLiteral("yhproj"), Qt::CaseInsensitive) == 0) {
@@ -857,6 +891,7 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
     connect(m_document, &doc::Document::structureChanged, this, [this]() {
         m_colorGradingHistogramDirty = true;
         syncAiResultLayerAvailability();
+        syncHdResultLayerAvailability();
         syncAutoColorUi();
         syncColorGradingUi();
         refreshColorGradingHistogramIfActive();
@@ -903,6 +938,30 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
             this, &PaintingRestoreWorkspace::onAiCompareOriginalChanged);
     connect(m_inspector, &editor::PropertyInspectorPanel::aiSettingsRequested,
             this, &PaintingRestoreWorkspace::onOpenPreferencesDialog);
+
+    connect(m_inspector, &editor::PropertyInspectorPanel::aiMattingApplyRequested,
+            this, &PaintingRestoreWorkspace::onApplyAiMatting);
+    connect(m_inspector, &editor::PropertyInspectorPanel::aiMattingCancelRequested,
+            this, &PaintingRestoreWorkspace::onCancelAiMatting);
+    connect(m_inspector, &editor::PropertyInspectorPanel::aiMattingResetRequested,
+            this, [this]() { resetAiMattingSession(true); });
+    connect(m_inspector, &editor::PropertyInspectorPanel::aiMattingUndoPromptRequested,
+            this, [this]() {
+                if (auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting))) {
+                    mattingTool->undoLastPrompt();
+                }
+            });
+
+    connect(m_inspector, &editor::PropertyInspectorPanel::hdAnalyzePromptRequested,
+            this, &PaintingRestoreWorkspace::onAnalyzeHdRestorePrompt);
+    connect(m_inspector, &editor::PropertyInspectorPanel::hdRestoreTriggered,
+            this, &PaintingRestoreWorkspace::onExecuteHdRestore);
+    connect(m_inspector, &editor::PropertyInspectorPanel::hdRestoreCancelRequested,
+            this, &PaintingRestoreWorkspace::onCancelHdRestore);
+    connect(m_inspector, &editor::PropertyInspectorPanel::hdCompareOriginalChanged,
+            this, &PaintingRestoreWorkspace::onHdCompareOriginalChanged);
+    connect(m_inspector, &editor::PropertyInspectorPanel::hdStrengthChanged,
+            this, &PaintingRestoreWorkspace::onHdStrengthChanged);
 
     connect(m_inspector, &editor::PropertyInspectorPanel::layerExtractRequested,
             this, [this](const algo::LayerExtractionParams& params) {
@@ -1000,6 +1059,7 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
 
     syncAutoColorUi();
     syncColorGradingUi();
+    syncAiMattingModelStatus();
 
     connect(m_aiPromptProvider, &ai::IRestorePromptProvider::progressChanged,
             this, &PaintingRestoreWorkspace::onAiPromptProgress);
@@ -1014,6 +1074,8 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
 PaintingRestoreWorkspace::~PaintingRestoreWorkspace()
 {
     onCancelAiRestore();
+    onCancelAiMatting();
+    onCancelHdRestore();
     closeColorRangeDialogIfOpen();
 }
 
@@ -1150,11 +1212,23 @@ void PaintingRestoreWorkspace::populateMenuBar(QMenuBar* menuBar)
         m_toolManager->setActiveTool(editor::ToolId::SpotHealing);
     });
 
-    QAction* aiToolAct = editMenu->addAction(QStringLiteral("AI 自动修复"));
+    QAction* aiToolAct = editMenu->addAction(QStringLiteral("自动修复"));
     aiToolAct->setObjectName(QStringLiteral("aiAutoRestoreMenuAction"));
     aiToolAct->setShortcut(QKeySequence(Qt::Key_K));
     connect(aiToolAct, &QAction::triggered, this, [this]() {
         m_toolManager->setActiveTool(editor::ToolId::AiAutoRestore);
+    });
+
+    QAction* mattingToolAct = editMenu->addAction(QStringLiteral("智能抠图"));
+    mattingToolAct->setObjectName(QStringLiteral("aiMattingMenuAction"));
+    connect(mattingToolAct, &QAction::triggered, this, [this]() {
+        m_toolManager->setActiveTool(editor::ToolId::AiMatting);
+    });
+
+    QAction* hdToolAct = editMenu->addAction(QStringLiteral("高清修复"));
+    hdToolAct->setObjectName(QStringLiteral("hdRestoreMenuAction"));
+    connect(hdToolAct, &QAction::triggered, this, [this]() {
+        m_toolManager->setActiveTool(editor::ToolId::HdRestore);
     });
 
     QAction* layerExtractAct = editMenu->addAction(QStringLiteral("分层提取"));
@@ -1501,7 +1575,9 @@ QWidget* PaintingRestoreWorkspace::createRightToolPanel()
         {editor::ToolId::Crop, "裁剪工具", "cropToolButton"},
         {editor::ToolId::CloneStamp, "仿制图章", "cloneStampToolButton"},
         {editor::ToolId::SpotHealing, "污点修复画笔", "spotHealingToolButton"},
-        {editor::ToolId::AiAutoRestore, "AI 自动修复", "aiRestoreToolButton"},
+        {editor::ToolId::AiAutoRestore, "自动修复", "aiRestoreToolButton"},
+        {editor::ToolId::AiMatting, "智能抠图", "aiMattingToolButton"},
+        {editor::ToolId::HdRestore, "高清修复", "hdRestoreToolButton"},
         {editor::ToolId::LayerExtract, "分层提取", "layerExtractToolButton"},
         {editor::ToolId::AutoColor, "自动校色", "autoColorToolButton"},
         {editor::ToolId::ManualColor, "调色", "manualColorToolButton"},
@@ -1656,6 +1732,16 @@ bool PaintingRestoreWorkspace::openImageFile(const QString& filePath, QString* e
         healingTool->resetStrokeState();
     }
     onCancelAiRestore();
+    onCancelAiMatting();
+    onCancelHdRestore();
+    onHdCompareOriginalChanged(false);
+    m_lastHdResultLayerId = QUuid();
+    m_lastAutoHdPrompt.clear();
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        hdTool->setResultLayerId(QUuid());
+        hdTool->setCustomPrompt(QString());
+    }
+    resetAiMattingSession(true);
     onAiCompareOriginalChanged(false);
     resetAutoColorState(true);
     m_lastAutoGeneratedPrompt.clear();
@@ -1745,6 +1831,16 @@ bool PaintingRestoreWorkspace::openProjectFile(const QString& filePath, QString*
         healingTool->resetStrokeState();
     }
     onCancelAiRestore();
+    onCancelAiMatting();
+    onCancelHdRestore();
+    onHdCompareOriginalChanged(false);
+    m_lastHdResultLayerId = QUuid();
+    m_lastAutoHdPrompt.clear();
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        hdTool->setResultLayerId(QUuid());
+        hdTool->setCustomPrompt(QString());
+    }
+    resetAiMattingSession(true);
     onAiCompareOriginalChanged(false);
     resetAutoColorState(true);
     m_lastAutoGeneratedPrompt.clear();
@@ -1786,6 +1882,8 @@ bool PaintingRestoreWorkspace::openProjectFile(const QString& filePath, QString*
         static_cast<int>(std::lround(restored.autoColorPreview.strength01 * 100.0f)), 0, 100);
 
     m_document->restoreProjectState(std::move(restored));
+    onCancelAiMatting();
+    resetAiMattingSession(true);
     syncAutoColorUi();
     syncColorGradingUi();
     refreshColorGradingHistogramIfActive();
@@ -2037,6 +2135,16 @@ void PaintingRestoreWorkspace::onOpenCanvasSizeDialog()
         healingTool->resetStrokeState();
     }
     onCancelAiRestore();
+    onCancelAiMatting();
+    onCancelHdRestore();
+    onHdCompareOriginalChanged(false);
+    m_lastHdResultLayerId = QUuid();
+    m_lastAutoHdPrompt.clear();
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        hdTool->setResultLayerId(QUuid());
+        hdTool->setCustomPrompt(QString());
+    }
+    resetAiMattingSession(true);
     onAiCompareOriginalChanged(false);
     m_lastAutoGeneratedPrompt.clear();
     m_lastAutoPromptBounds = QRect();
@@ -2219,7 +2327,7 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
         });
 
     auto* noteLbl = new QLabel(
-        QStringLiteral("书画「AI 自动修复」统一使用火山引擎方舟 Seed / Seedream 系列模型：留空提示词时先由 VL 模型分析画面生成修复指令，"
+        QStringLiteral("书画「自动修复」统一使用火山引擎方舟 Seed / Seedream 系列模型：留空提示词时先由 VL 模型分析画面生成修复指令，"
                        "再交由 Seedream 执行修复；手动填写提示词则直接修复。全应用共用同一个火山方舟 ARK API Key。"),
         aiGroup);
     noteLbl->setObjectName(QStringLiteral("aiConfigNoteLabel"));
@@ -2466,6 +2574,12 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
 bool PaintingRestoreWorkspace::startAiRestoreJob(bool promptOnly)
 {
     if (!m_document || !m_aiProvider || !m_aiPromptProvider || isAiRestorePipelineBusy()) {
+        return false;
+    }
+    if (isHdRestorePipelineBusy()) {
+        if (m_inspector) {
+            m_inspector->setAiStatusMessage(QStringLiteral("当前有「高清修复」任务正在执行，请等待完成或取消后再试"), true);
+        }
         return false;
     }
 
@@ -2920,6 +3034,10 @@ void PaintingRestoreWorkspace::onCancelAiRestore()
 
 void PaintingRestoreWorkspace::onAiPromptProgress(int percent, const QString& statusText)
 {
+    if (m_pendingHdJob.active) {
+        onHdPromptProgress(percent, statusText);
+        return;
+    }
     if (!m_pendingAiJob.active) {
         return;
     }
@@ -2943,6 +3061,10 @@ void PaintingRestoreWorkspace::onAiPromptProgress(int percent, const QString& st
 
 void PaintingRestoreWorkspace::onAiPromptCompleted(const ai::AiRestorePromptResult& result)
 {
+    if (m_pendingHdJob.active) {
+        onHdPromptCompleted(result);
+        return;
+    }
     if (!m_pendingAiJob.active) {
         return;
     }
@@ -3010,6 +3132,10 @@ void PaintingRestoreWorkspace::onAiPromptCompleted(const ai::AiRestorePromptResu
 
 void PaintingRestoreWorkspace::onAiRestoreProgress(int percent, const QString& statusText)
 {
+    if (m_pendingHdJob.active) {
+        onHdRestoreProgress(percent, statusText);
+        return;
+    }
     if (!m_pendingAiJob.active) {
         return;
     }
@@ -3032,6 +3158,10 @@ void PaintingRestoreWorkspace::onAiRestoreProgress(int percent, const QString& s
 
 void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& result)
 {
+    if (m_pendingHdJob.active) {
+        onHdRestoreCompleted(result);
+        return;
+    }
     if (!m_pendingAiJob.active) {
         return;
     }
@@ -3824,6 +3954,1354 @@ bool PaintingRestoreWorkspace::executeBatchColorExtraction(
         QStringLiteral("已在当前组内新建 %1 个色彩提取层（耗时 %2 ms）").arg(createdCount).arg(timer.elapsed()),
         false);
     return true;
+}
+
+void PaintingRestoreWorkspace::syncAiMattingModelStatus()
+{
+    if (!m_inspector) {
+        return;
+    }
+    QString missing;
+    const bool ready = algo::matting::isInteractiveMattingModelReady(&missing);
+    m_inspector->setAiMattingModelStatus(ready, ready ? QString() : missing);
+}
+
+void PaintingRestoreWorkspace::resetAiMattingSession(bool clearTool)
+{
+    onCancelAiMatting();
+    m_mattingCache = {};
+    m_mattingPendingPromptRerun = false;
+    m_mattingPendingRefineRerun = false;
+    if (clearTool) {
+        if (auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting))) {
+            mattingTool->clearSession();
+        }
+    }
+    if (m_inspector) {
+        m_inspector->setAiMattingStatusMessage(QString(), false);
+    }
+}
+
+void PaintingRestoreWorkspace::onCancelAiMatting()
+{
+    ++m_mattingJobToken;
+    if (m_mattingCancelFlag) {
+        m_mattingCancelFlag->store(true, std::memory_order_release);
+        m_mattingCancelFlag.reset();
+    }
+    m_mattingPendingPromptRerun = false;
+    m_mattingPendingRefineRerun = false;
+    if (m_mattingBusy) {
+        m_mattingBusy = false;
+        if (auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting))) {
+            mattingTool->setBusyState(false);
+        }
+        if (m_inspector) {
+            m_inspector->setAiMattingBusyState(false);
+            m_inspector->setAiMattingStatusMessage(QStringLiteral("已取消 AI 抠图计算。"), false);
+        }
+    }
+}
+
+void PaintingRestoreWorkspace::onAiMattingPromptsChanged()
+{
+    auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting));
+    if (!mattingTool || !m_document || !m_document->hasVisibleContent()) {
+        return;
+    }
+
+    if (!mattingTool->hasPrompts()) {
+        m_mattingCache.lastAiProb01.clear();
+        if (m_inspector) {
+            m_inspector->setAiMattingStatusMessage(QString(), false);
+        }
+        return;
+    }
+
+    if (m_mattingBusy) {
+        // 正在执行上一轮推理时合并请求，完成后立即重算最新点/框，杜绝后台线程堆积
+        m_mattingPendingPromptRerun = true;
+        return;
+    }
+
+    QString missingReason;
+    if (!algo::matting::isInteractiveMattingModelReady(&missingReason)) {
+        if (m_inspector) {
+            m_inspector->setAiMattingModelStatus(false, missingReason);
+            m_inspector->setAiMattingStatusMessage(missingReason, true);
+        }
+        return;
+    }
+
+    const QSize canvasSize = m_document->canvasSize();
+    const std::uint64_t docRev = m_document->visualRevision();
+    const algo::MattingPromptSet prompts = mattingTool->prompts();
+    const algo::MattingRefineParams refineParams = mattingTool->refineParams();
+
+    const QRect existingRoi = (m_mattingCache.encodedRoi
+                               && m_mattingCache.sourceVisualRevision == docRev
+                               && m_mattingCache.sourceCanvasSize == canvasSize)
+        ? m_mattingCache.encodedRoi->roiCanvasRect
+        : QRect();
+    const QRect targetRoi = editor::AiMattingTool::computeAdaptiveFocusRoi(prompts, canvasSize, existingRoi);
+    if (!targetRoi.isValid() || targetRoi.isEmpty()) {
+        return;
+    }
+
+    const bool reuseEncoded = m_mattingCache.encodedRoi
+        && m_mattingCache.encodedRoi->isValid()
+        && m_mattingCache.sourceVisualRevision == docRev
+        && m_mattingCache.sourceCanvasSize == canvasSize
+        && m_mattingCache.encodedRoi->roiCanvasRect == targetRoi;
+
+    std::shared_ptr<const algo::MattingEncodedRoi> cachedEncoded = reuseEncoded ? m_mattingCache.encodedRoi : nullptr;
+    std::vector<std::uint8_t> capturedRgb8;
+    std::vector<std::uint8_t> capturedAlpha8;
+    QSize capturedWorkingSize;
+
+    if (!reuseEncoded) {
+        // 主线程仅通过 Mipmap 按需合成目标 ROI 的 <= 1280px 工作图（1GB TIF 毫秒级、零整图分配）
+        constexpr int kMaxWorkingEdge = 1280;
+        const int longestRoi = std::max(targetRoi.width(), targetRoi.height());
+        const double targetScale = (longestRoi > kMaxWorkingEdge)
+            ? (static_cast<double>(kMaxWorkingEdge) / static_cast<double>(longestRoi))
+            : 1.0;
+        const doc::CompositeBuffer comp = m_document->projection()->compositeViewportRegion(
+            *m_document, targetScale, targetRoi);
+        if (comp.isEmpty()) {
+            if (m_inspector) {
+                m_inspector->setAiMattingStatusMessage(QStringLiteral("当前区域无可分析像素。"), true);
+            }
+            return;
+        }
+
+        // 若合成层尺寸仍超出上限，按工作分辨率规整，并解预乘平铺浅灰底
+        int workW = comp.width();
+        int workH = comp.height();
+        std::vector<std::uint8_t> workPremul;
+        const std::uint8_t* premulSrc = comp.pixels.data();
+        if (std::max(workW, workH) > kMaxWorkingEdge) {
+            const double sc = static_cast<double>(kMaxWorkingEdge) / static_cast<double>(std::max(workW, workH));
+            const int dstW = std::max(1, static_cast<int>(std::lround(workW * sc)));
+            const int dstH = std::max(1, static_cast<int>(std::lround(workH * sc)));
+            workPremul.resize(static_cast<std::size_t>(dstW) * dstH * 4U);
+            if (algo::resizeRgba8Premul(
+                    comp.pixels.data(),
+                    workW,
+                    workH,
+                    comp.bytesPerLine(),
+                    dstW,
+                    dstH,
+                    workPremul.data(),
+                    dstW * 4)) {
+                workW = dstW;
+                workH = dstH;
+                premulSrc = workPremul.data();
+            }
+        }
+
+        capturedWorkingSize = QSize(workW, workH);
+        const std::size_t pixCount = static_cast<std::size_t>(workW) * workH;
+        capturedRgb8.resize(pixCount * 3U);
+        capturedAlpha8.resize(pixCount);
+        constexpr int kBgGray = 240;
+        for (std::size_t i = 0; i < pixCount; ++i) {
+            const std::uint8_t r = premulSrc[i * 4 + 0];
+            const std::uint8_t g = premulSrc[i * 4 + 1];
+            const std::uint8_t b = premulSrc[i * 4 + 2];
+            const std::uint8_t a = premulSrc[i * 4 + 3];
+            capturedAlpha8[i] = a;
+            if (a == 255) {
+                capturedRgb8[i * 3 + 0] = r;
+                capturedRgb8[i * 3 + 1] = g;
+                capturedRgb8[i * 3 + 2] = b;
+            } else if (a == 0) {
+                capturedRgb8[i * 3 + 0] = kBgGray;
+                capturedRgb8[i * 3 + 1] = kBgGray;
+                capturedRgb8[i * 3 + 2] = kBgGray;
+            } else {
+                const int invA = 255 - static_cast<int>(a);
+                capturedRgb8[i * 3 + 0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(r) + (kBgGray * invA + 127) / 255, 0, 255));
+                capturedRgb8[i * 3 + 1] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(g) + (kBgGray * invA + 127) / 255, 0, 255));
+                capturedRgb8[i * 3 + 2] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(b) + (kBgGray * invA + 127) / 255, 0, 255));
+            }
+        }
+    }
+
+    const bool preserveManual = reuseEncoded && mattingTool->hasManualBrushEdits();
+    std::vector<std::uint8_t> manualOverrideCopy;
+    if (preserveManual) {
+        manualOverrideCopy = mattingTool->manualOverride8();
+    }
+
+    const std::uint64_t token = ++m_mattingJobToken;
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_mattingCancelFlag = cancelFlag;
+    m_mattingBusy = true;
+    m_mattingPendingPromptRerun = false;
+
+    const QString busyMsg = reuseEncoded
+        ? QStringLiteral("正在实时解码提示点并精修边缘...")
+        : QStringLiteral("正在编码当前目标区域特征（首次约 0.5–1.5 秒，后续点击毫秒级响应）...");
+    mattingTool->setBusyState(true, busyMsg);
+    if (m_inspector) {
+        m_inspector->setAiMattingBusyState(true, reuseEncoded ? 55 : 22, busyMsg);
+    }
+
+    QPointer<PaintingRestoreWorkspace> weakSelf(this);
+    std::thread([weakSelf,
+                 token,
+                 cancelFlag,
+                 docRev,
+                 canvasSize,
+                 targetRoi,
+                 prompts,
+                 refineParams,
+                 cachedEncoded = std::move(cachedEncoded),
+                 capturedRgb8 = std::move(capturedRgb8),
+                 capturedAlpha8 = std::move(capturedAlpha8),
+                 capturedWorkingSize,
+                 preserveManual,
+                 manualOverrideCopy = std::move(manualOverrideCopy)]() mutable {
+        QElapsedTimer timer;
+        timer.start();
+
+        bool ok = true;
+        QString errMsg;
+        std::shared_ptr<const algo::MattingEncodedRoi> activeEncoded = std::move(cachedEncoded);
+        const bool didEncode = !activeEncoded;
+
+        if (!activeEncoded) {
+            auto fresh = std::make_shared<algo::MattingEncodedRoi>();
+            ok = algo::matting::encodeInteractiveMattingRoi(
+                capturedRgb8.data(),
+                capturedAlpha8.data(),
+                capturedWorkingSize.width(),
+                capturedWorkingSize.height(),
+                targetRoi,
+                *fresh,
+                &errMsg);
+            if (ok) {
+                activeEncoded = std::move(fresh);
+            }
+        }
+
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::vector<float> prob01;
+        float score = 0.0f;
+        int chosenVariant = 0;
+        if (ok) {
+            ok = algo::matting::decodeInteractiveMattingPrompts(
+                *activeEncoded,
+                prompts,
+                refineParams.maskVariant,
+                prob01,
+                &score,
+                &chosenVariant,
+                &errMsg);
+        }
+
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        std::vector<std::uint8_t> refinedAlpha8;
+        if (ok) {
+            const std::vector<std::uint8_t>* ovPtr =
+                (preserveManual && manualOverrideCopy.size() == prob01.size())
+                    ? &manualOverrideCopy
+                    : nullptr;
+            ok = algo::matting::refineMattingAlphaWorking(
+                activeEncoded->workingRgb8,
+                activeEncoded->workingAlpha8,
+                activeEncoded->workingSize.width(),
+                activeEncoded->workingSize.height(),
+                prob01,
+                ovPtr,
+                refineParams,
+                refinedAlpha8);
+            if (!ok && errMsg.isEmpty()) {
+                errMsg = QStringLiteral("边缘引导精修失败。");
+            }
+        }
+
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const qint64 elapsedMs = timer.elapsed();
+        QMetaObject::invokeMethod(
+            qApp,
+            [weakSelf,
+             token,
+             ok,
+             errMsg,
+             docRev,
+             canvasSize,
+             didEncode,
+             score,
+             chosenVariant,
+             elapsedMs,
+             preserveManual,
+             activeEncoded = std::move(activeEncoded),
+             prob01 = std::move(prob01),
+             refinedAlpha8 = std::move(refinedAlpha8)]() mutable {
+                if (!weakSelf || token != weakSelf->m_mattingJobToken) {
+                    return;
+                }
+                weakSelf->m_mattingBusy = false;
+                weakSelf->m_mattingCancelFlag.reset();
+
+                auto* tool = dynamic_cast<editor::AiMattingTool*>(
+                    weakSelf->m_toolManager->tool(editor::ToolId::AiMatting));
+                if (tool) {
+                    tool->setBusyState(false);
+                }
+
+                if (ok && activeEncoded) {
+                    weakSelf->m_mattingCache.sourceVisualRevision = docRev;
+                    weakSelf->m_mattingCache.sourceCanvasSize = canvasSize;
+                    weakSelf->m_mattingCache.encodedRoi = activeEncoded;
+                    weakSelf->m_mattingCache.lastAiProb01 = std::move(prob01);
+                    if (tool) {
+                        tool->setPreviewData(
+                            activeEncoded->roiCanvasRect,
+                            activeEncoded->workingSize,
+                            activeEncoded->workingRgb8,
+                            refinedAlpha8,
+                            preserveManual);
+                    }
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setAiMattingBusyState(false);
+                        weakSelf->m_inspector->setAiMattingStatusMessage(
+                            QStringLiteral("%1完成（层 %2，置信度 %3%，耗时 %4 ms）— 按 Enter 应用")
+                                .arg(didEncode ? QStringLiteral("编码并抠图") : QStringLiteral("实时微调"))
+                                .arg(chosenVariant)
+                                .arg(std::clamp(static_cast<int>(std::lround(score * 100.0f)), 0, 100))
+                                .arg(elapsedMs),
+                            false);
+                    }
+                } else {
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setAiMattingBusyState(false);
+                        weakSelf->m_inspector->setAiMattingStatusMessage(
+                            errMsg.isEmpty() ? QStringLiteral("AI 智能抠图推理失败。") : errMsg,
+                            true);
+                    }
+                }
+
+                if (weakSelf->m_mattingPendingPromptRerun) {
+                    weakSelf->m_mattingPendingPromptRerun = false;
+                    weakSelf->onAiMattingPromptsChanged();
+                } else if (weakSelf->m_mattingPendingRefineRerun) {
+                    weakSelf->m_mattingPendingRefineRerun = false;
+                    weakSelf->onAiMattingRefineChanged();
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+void PaintingRestoreWorkspace::onAiMattingRefineChanged()
+{
+    auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting));
+    if (!mattingTool || !m_mattingCache.encodedRoi || !m_mattingCache.encodedRoi->isValid()
+        || m_mattingCache.lastAiProb01.empty()) {
+        return;
+    }
+    if (m_mattingBusy) {
+        m_mattingPendingRefineRerun = true;
+        return;
+    }
+
+    const auto& enc = *m_mattingCache.encodedRoi;
+    const auto params = mattingTool->refineParams();
+    const std::vector<std::uint8_t>* ovPtr =
+        (mattingTool->hasManualBrushEdits() && mattingTool->manualOverride8().size() == m_mattingCache.lastAiProb01.size())
+            ? &mattingTool->manualOverride8()
+            : nullptr;
+
+    std::vector<std::uint8_t> refinedAlpha8;
+    if (algo::matting::refineMattingAlphaWorking(
+            enc.workingRgb8,
+            enc.workingAlpha8,
+            enc.workingSize.width(),
+            enc.workingSize.height(),
+            m_mattingCache.lastAiProb01,
+            ovPtr,
+            params,
+            refinedAlpha8)) {
+        mattingTool->updateRefinedAlphaOnly(refinedAlpha8);
+    }
+}
+
+void PaintingRestoreWorkspace::onApplyAiMatting()
+{
+    auto* mattingTool = dynamic_cast<editor::AiMattingTool*>(m_toolManager->tool(editor::ToolId::AiMatting));
+    if (!mattingTool || !m_document || m_mattingBusy) {
+        return;
+    }
+    if (!mattingTool->hasPreviewMatte() || !m_mattingCache.encodedRoi || m_mattingCache.lastAiProb01.empty()) {
+        if (m_inspector) {
+            m_inspector->setAiMattingStatusMessage(QStringLiteral("请先框选或点选目标并生成预览后再应用。"), true);
+        }
+        return;
+    }
+
+    const algo::MattingOutputMode outMode = mattingTool->outputMode();
+    const bool activeOnly = (outMode == algo::MattingOutputMode::CutToNewLayer
+                             || outMode == algo::MattingOutputMode::EraseBackground);
+    if (activeOnly && !m_document->canPaintOnActiveLayer()) {
+        if (m_inspector) {
+            m_inspector->setAiMattingStatusMessage(
+                QStringLiteral("当前活动图层已锁定或非像素图层，无法执行剪切或删除背景；请解锁或改选「抠出到新建图层」。"),
+                true);
+        }
+        return;
+    }
+
+    const QSize canvasSize = m_document->canvasSize();
+    const auto srcDevice = m_document->projection()->compositeFullToDevice(*m_document, activeOnly, true);
+    if (!srcDevice || srcDevice->allocatedTileCount() == 0) {
+        if (m_inspector) {
+            m_inspector->setAiMattingStatusMessage(QStringLiteral("当前源图层无有效像素。"), true);
+        }
+        return;
+    }
+
+    const QRect roiCanvas = m_mattingCache.encodedRoi->roiCanvasRect;
+    const QSize workingSize = m_mattingCache.encodedRoi->workingSize;
+    const std::vector<float> aiProbCopy = m_mattingCache.lastAiProb01;
+    std::vector<std::uint8_t> manualOverrideCopy;
+    if (mattingTool->hasManualBrushEdits() && mattingTool->manualOverride8().size() == aiProbCopy.size()) {
+        manualOverrideCopy = mattingTool->manualOverride8();
+    }
+    const algo::MattingRefineParams refineParams = mattingTool->refineParams();
+    const bool needForegroundRgba = (outMode == algo::MattingOutputMode::NewLayer
+                                     || outMode == algo::MattingOutputMode::CutToNewLayer);
+
+    const std::uint64_t token = ++m_mattingJobToken;
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_mattingCancelFlag = cancelFlag;
+    m_mattingBusy = true;
+
+    mattingTool->setBusyState(true, QStringLiteral("正在原分辨率精抠并生成结果..."));
+    if (m_inspector) {
+        m_inspector->setAiMattingBusyState(true, 15, QStringLiteral("正在原分辨率精抠并生成结果..."));
+    }
+
+    QPointer<PaintingRestoreWorkspace> weakSelf(this);
+    std::thread([weakSelf,
+                 token,
+                 cancelFlag,
+                 srcDevice,
+                 canvasSize,
+                 roiCanvas,
+                 workingSize,
+                 aiProbCopy = std::move(aiProbCopy),
+                 manualOverrideCopy = std::move(manualOverrideCopy),
+                 refineParams,
+                 outMode,
+                 needForegroundRgba]() mutable {
+        QElapsedTimer timer;
+        timer.start();
+
+        auto progressCb = [weakSelf, token](int pct, const QString& stage) {
+            QMetaObject::invokeMethod(
+                qApp,
+                [weakSelf, token, pct, stage]() {
+                    if (!weakSelf || token != weakSelf->m_mattingJobToken || !weakSelf->m_mattingBusy) {
+                        return;
+                    }
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setAiMattingBusyState(true, pct, stage);
+                    }
+                },
+                Qt::QueuedConnection);
+        };
+
+        const std::vector<std::uint8_t>* ovPtr = manualOverrideCopy.empty() ? nullptr : &manualOverrideCopy;
+        algo::matting::MattingFullResOutput fullRes = algo::matting::buildFullResMattingOutput(
+            *srcDevice,
+            canvasSize,
+            roiCanvas,
+            workingSize,
+            aiProbCopy,
+            ovPtr,
+            refineParams,
+            needForegroundRgba,
+            progressCb,
+            cancelFlag.get());
+
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        const qint64 elapsedMs = timer.elapsed();
+        QMetaObject::invokeMethod(
+            qApp,
+            [weakSelf, token, outMode, elapsedMs, fullRes = std::move(fullRes)]() mutable {
+                if (!weakSelf || token != weakSelf->m_mattingJobToken) {
+                    return;
+                }
+                weakSelf->m_mattingBusy = false;
+                weakSelf->m_mattingCancelFlag.reset();
+
+                auto* tool = dynamic_cast<editor::AiMattingTool*>(
+                    weakSelf->m_toolManager->tool(editor::ToolId::AiMatting));
+                if (tool) {
+                    tool->setBusyState(false);
+                }
+                if (weakSelf->m_inspector) {
+                    weakSelf->m_inspector->setAiMattingBusyState(false);
+                }
+
+                if (!fullRes.ok || fullRes.cancelled) {
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setAiMattingStatusMessage(
+                            fullRes.errorMessage.isEmpty() ? QStringLiteral("原分辨率抠图生成失败。") : fullRes.errorMessage,
+                            true);
+                    }
+                    return;
+                }
+                if (fullRes.empty) {
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setAiMattingStatusMessage(
+                            QStringLiteral("当前抠图前景为空，请添加绿色保留点 (+) 后重试。"),
+                            true);
+                    }
+                    return;
+                }
+
+                QUuid createdLayerId;
+                const bool applied = weakSelf->m_document->applyMattingResult(
+                    outMode,
+                    std::move(fullRes.alphaMaskDevice),
+                    fullRes.tightBoundsCanvas,
+                    std::move(fullRes.foregroundRgbaDevice),
+                    QStringLiteral("智能抠图"),
+                    &createdLayerId);
+
+                if (!applied) {
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setAiMattingStatusMessage(
+                            QStringLiteral("应用抠图结果失败，请检查当前图层是否可编辑。"),
+                            true);
+                    }
+                    return;
+                }
+
+                // 清理本次交互覆盖层与缓存，让新生成的透明图层或蚂蚁线选区立刻清晰可见
+                weakSelf->m_mattingCache = {};
+                if (tool) {
+                    tool->clearSession();
+                }
+
+                QString summary;
+                switch (outMode) {
+                case algo::MattingOutputMode::NewLayer:
+                    summary = QStringLiteral("已抠出到新建透明图层「智能抠图」（耗时 %1 ms），支持 Ctrl+Z 撤销。").arg(elapsedMs);
+                    break;
+                case algo::MattingOutputMode::Selection:
+                    summary = QStringLiteral("已将精细抠图蒙版转为活动选区（耗时 %1 ms），可直接调色、变换或自动修复。").arg(elapsedMs);
+                    break;
+                case algo::MattingOutputMode::CutToNewLayer:
+                    summary = QStringLiteral("已剪切前景至新建图层「智能抠图」（耗时 %1 ms），支持 Ctrl+Z 撤销。").arg(elapsedMs);
+                    break;
+                case algo::MattingOutputMode::EraseBackground:
+                    summary = QStringLiteral("已删除当前图层背景并保留抠出前景（耗时 %1 ms），支持 Ctrl+Z 撤销。").arg(elapsedMs);
+                    break;
+                }
+                if (weakSelf->m_inspector) {
+                    weakSelf->m_inspector->setAiMattingStatusMessage(summary, false);
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
+}
+
+bool PaintingRestoreWorkspace::isHdRestorePipelineBusy() const
+{
+    return m_pendingHdJob.active || m_hdWorkerBusy;
+}
+
+void PaintingRestoreWorkspace::onHdCompareOriginalChanged(bool active)
+{
+    if (!m_document) {
+        return;
+    }
+    if (active) {
+        if (!m_lastHdResultLayerId.isNull() && !m_hdCompareHidLayer) {
+            if (auto node = m_document->findNode(m_lastHdResultLayerId); node && node->isVisible()) {
+                m_document->previewNodeVisible(m_lastHdResultLayerId, false);
+                m_hdCompareHidLayer = true;
+            }
+        }
+    } else if (m_hdCompareHidLayer) {
+        if (!m_lastHdResultLayerId.isNull()) {
+            m_document->previewNodeVisible(m_lastHdResultLayerId, true);
+        }
+        m_hdCompareHidLayer = false;
+    }
+}
+
+void PaintingRestoreWorkspace::onHdStrengthChanged(int percent, bool commit)
+{
+    if (!m_document || m_lastHdResultLayerId.isNull()) {
+        return;
+    }
+    auto node = m_document->findNode(m_lastHdResultLayerId);
+    if (!node) {
+        return;
+    }
+    const float op = std::clamp(static_cast<float>(percent) / 100.0f, 0.0f, 1.0f);
+    if (commit) {
+        m_document->setNodeOpacity(m_lastHdResultLayerId, op);
+    } else {
+        m_document->previewNodeOpacity(m_lastHdResultLayerId, op);
+    }
+}
+
+void PaintingRestoreWorkspace::syncHdResultLayerAvailability()
+{
+    if (m_lastHdResultLayerId.isNull()) {
+        return;
+    }
+    if (!m_document || !m_document->findNode(m_lastHdResultLayerId)) {
+        m_hdCompareHidLayer = false;
+        m_lastHdResultLayerId = QUuid();
+        if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+            hdTool->setResultLayerId(QUuid());
+        }
+    }
+}
+
+void PaintingRestoreWorkspace::onAnalyzeHdRestorePrompt()
+{
+    startHdRestoreJob(true);
+}
+
+void PaintingRestoreWorkspace::onExecuteHdRestore()
+{
+    startHdRestoreJob(false);
+}
+
+void PaintingRestoreWorkspace::onCancelHdRestore()
+{
+    ++m_hdJobToken;
+    if (m_hdCancelFlag) {
+        m_hdCancelFlag->store(true, std::memory_order_release);
+        m_hdCancelFlag.reset();
+    }
+    const bool wasActive = m_pendingHdJob.active || m_hdWorkerBusy;
+    m_hdWorkerBusy = false;
+    if (m_pendingHdJob.active) {
+        m_pendingHdJob = PendingHdJob{};
+        if (m_aiPromptProvider && m_aiPromptProvider->isBusy()) {
+            m_aiPromptProvider->cancelCurrent();
+        }
+        if (m_aiProvider && m_aiProvider->isBusy()) {
+            m_aiProvider->cancelCurrent();
+        }
+    }
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        hdTool->setBusyState(false);
+    }
+    if (wasActive && m_inspector) {
+        m_inspector->setHdBusyState(false);
+        m_inspector->setHdStatusMessage(QStringLiteral("已取消高清修复任务。"), false);
+    }
+}
+
+bool PaintingRestoreWorkspace::startHdRestoreJob(bool promptOnly)
+{
+    if (!m_document || !m_aiProvider || !m_aiPromptProvider || isHdRestorePipelineBusy()) {
+        return false;
+    }
+    if (isAiRestorePipelineBusy()) {
+        if (m_inspector) {
+            m_inspector->setHdStatusMessage(QStringLiteral("当前有「自动修复」任务正在执行，请等待完成或取消后再试"), true);
+        }
+        return false;
+    }
+
+    auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore));
+    if (!hdTool) {
+        return false;
+    }
+
+    if (hdTool->isComparingOriginal()) {
+        hdTool->setComparingOriginal(false);
+    }
+    if (!m_document->hasVisibleContent()) {
+        if (m_inspector) {
+            m_inspector->setHdStatusMessage(QStringLiteral("当前画布无可见书画内容，无法执行高清修复。"), true);
+        }
+        return false;
+    }
+
+    QString userPrompt = hdTool->customPrompt().trimmed();
+    // 若提示词仍是上一轮自动回显的指令且切换了修复模式，自动刷新，避免旧指令粘连
+    if (!m_lastAutoHdPrompt.isEmpty() && userPrompt == m_lastAutoHdPrompt && hdTool->hdMode() != m_lastAutoHdMode) {
+        m_lastAutoHdPrompt.clear();
+        userPrompt.clear();
+        hdTool->setCustomPrompt(QString());
+    }
+    const bool needVlPrompt = promptOnly || (hdTool->useVlAnalyze() && userPrompt.isEmpty());
+
+    auto isLocalHost = [](const QString& endpointUrl) {
+        const QString hostLower = QUrl(endpointUrl.trimmed()).host().trimmed().toLower();
+        return hostLower == QStringLiteral("127.0.0.1")
+            || hostLower == QStringLiteral("localhost")
+            || hostLower == QStringLiteral("::1");
+    };
+
+    const ai::AiEndpointConfig editCfg = m_aiProvider->config();
+    if (!promptOnly && editCfg.apiKey.trimmed().isEmpty() && !isLocalHost(editCfg.endpointUrl)) {
+        if (m_inspector) {
+            m_inspector->setHdStatusMessage(QStringLiteral("请先在「AI 配置」中填写火山方舟 ARK API Key"), true);
+        }
+        return false;
+    }
+    if (needVlPrompt) {
+        const ai::AiRestorePromptConfig promptCfg = m_aiPromptProvider->config();
+        if (promptCfg.apiKey.trimmed().isEmpty() && !isLocalHost(promptCfg.endpointUrl)) {
+            if (m_inspector) {
+                m_inspector->setHdStatusMessage(QStringLiteral("请先在「AI 配置」中填写火山方舟 ARK API Key"), true);
+            }
+            return false;
+        }
+    }
+
+    const QSize origCanvasSize = m_document->canvasSize();
+    const QRect fullCanvasRect(QPoint(0, 0), origCanvasSize);
+    QRect srcCanvasRect = fullCanvasRect;
+    const ai::HdRestoreScope scope = hdTool->scope();
+
+    if (scope == ai::HdRestoreScope::CurrentViewport && m_canvasViewport && m_canvasViewport->viewportTransform()) {
+        const auto* vt = m_canvasViewport->viewportTransform();
+        const QRectF canvasScreen = vt->canvasRectInScreen();
+        const QSize vpSize = vt->viewportSize();
+        const QRectF visScreen = (vpSize.isValid() && !vpSize.isEmpty())
+            ? canvasScreen.intersected(QRectF(0.0, 0.0, vpSize.width(), vpSize.height()))
+            : canvasScreen;
+        if (visScreen.isValid() && !visScreen.isEmpty() && canvasScreen.width() > 1.0 && canvasScreen.height() > 1.0) {
+            const double u0 = (visScreen.left() - canvasScreen.left()) / canvasScreen.width();
+            const double v0 = (visScreen.top() - canvasScreen.top()) / canvasScreen.height();
+            const double u1 = (visScreen.right() - canvasScreen.left()) / canvasScreen.width();
+            const double v1 = (visScreen.bottom() - canvasScreen.top()) / canvasScreen.height();
+            const int x0 = std::clamp(static_cast<int>(std::floor(u0 * origCanvasSize.width())), 0, origCanvasSize.width() - 1);
+            const int y0 = std::clamp(static_cast<int>(std::floor(v0 * origCanvasSize.height())), 0, origCanvasSize.height() - 1);
+            const int x1 = std::clamp(static_cast<int>(std::ceil(u1 * origCanvasSize.width())) - 1, x0, origCanvasSize.width() - 1);
+            const int y1 = std::clamp(static_cast<int>(std::ceil(v1 * origCanvasSize.height())) - 1, y0, origCanvasSize.height() - 1);
+            const QRect visCanvas(QPoint(x0, y0), QPoint(x1, y1));
+            if (visCanvas.width() >= 32 && visCanvas.height() >= 32) {
+                srcCanvasRect = visCanvas;
+            }
+        }
+    }
+
+    const ai::HdRestoreResolutionPreset preset = hdTool->resolutionPreset();
+    const QSize apiImageSize = algo::computeHdRestoreTargetSize(
+        srcCanvasRect.size(),
+        static_cast<algo::HdTargetResolution>(preset));
+
+    const std::int64_t origArea = static_cast<std::int64_t>(origCanvasSize.width()) * origCanvasSize.height();
+    const std::int64_t apiArea = static_cast<std::int64_t>(apiImageSize.width()) * apiImageSize.height();
+    const bool willUpscaleCanvas = !promptOnly
+        && (scope == ai::HdRestoreScope::FullImage)
+        && hdTool->upscaleCanvasWhenHigher()
+        && (preset != ai::HdRestoreResolutionPreset::Original)
+        && (apiArea > static_cast<std::int64_t>(std::llround(origArea * 1.05)));
+
+    const QSize finalCanvasSize = willUpscaleCanvas ? apiImageSize : origCanvasSize;
+    const QRect finalPatchRect = (scope == ai::HdRestoreScope::FullImage)
+        ? QRect(QPoint(0, 0), finalCanvasSize)
+        : srcCanvasRect;
+
+    // 主线程通过 Mipmap 按需高速捕获待修复图像（1GB TIF 毫秒级、零整图内存暴涨）
+    constexpr int kMaxCaptureEdge = 3200;
+    const int longestSrc = std::max(srcCanvasRect.width(), srcCanvasRect.height());
+    const double captureScale = (longestSrc > kMaxCaptureEdge)
+        ? (static_cast<double>(kMaxCaptureEdge) / static_cast<double>(longestSrc))
+        : 1.0;
+    doc::CompositeBuffer comp = m_document->projection()->compositeViewportRegion(
+        *m_document, captureScale, srcCanvasRect);
+    if (comp.isEmpty()) {
+        if (m_inspector) {
+            m_inspector->setHdStatusMessage(QStringLiteral("读取当前画面图像失败。"), true);
+        }
+        return false;
+    }
+
+    m_pendingHdJob = PendingHdJob{};
+    m_pendingHdJob.active = true;
+    m_pendingHdJob.promptOnly = promptOnly;
+    m_pendingHdJob.mode = hdTool->hdMode();
+    m_pendingHdJob.scope = scope;
+    m_pendingHdJob.preset = preset;
+    m_pendingHdJob.willUpscaleCanvas = willUpscaleCanvas;
+    m_pendingHdJob.preserveTone = hdTool->preserveTone();
+    m_pendingHdJob.needVlPrompt = needVlPrompt;
+    m_pendingHdJob.strength01 = std::clamp(static_cast<float>(hdTool->strength()) / 100.0f, 0.01f, 1.0f);
+    m_pendingHdJob.userPrompt = userPrompt;
+    m_pendingHdJob.modelName = editCfg.model.trimmed().isEmpty()
+        ? QStringLiteral("doubao-seedream-5-5-261028")
+        : editCfg.model.trimmed();
+    m_pendingHdJob.origCanvasSize = origCanvasSize;
+    m_pendingHdJob.finalCanvasSize = finalCanvasSize;
+    m_pendingHdJob.srcCanvasRect = srcCanvasRect;
+    m_pendingHdJob.finalPatchRect = finalPatchRect;
+    m_pendingHdJob.apiImageSize = apiImageSize;
+    m_pendingHdJob.startMs = QDateTime::currentMSecsSinceEpoch();
+
+    const std::uint64_t token = ++m_hdJobToken;
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_hdCancelFlag = cancelFlag;
+    m_hdWorkerBusy = true;
+
+    const QString prepText = promptOnly
+        ? QStringLiteral("正在准备画面进行 VL 画质诊断...")
+        : QStringLiteral("正在后台准备 %1×%2 高清修复图像...")
+              .arg(apiImageSize.width())
+              .arg(apiImageSize.height());
+    hdTool->setBusyState(true, prepText);
+    if (m_inspector) {
+        m_inspector->setHdBusyState(true, 5, prepText);
+    }
+
+    QPointer<PaintingRestoreWorkspace> weakSelf(this);
+    const int compW = comp.width();
+    const int compH = comp.height();
+    std::vector<std::uint8_t> compPixels = std::move(comp.pixels);
+    const QSize targetPatchSize = finalPatchRect.size();
+
+    std::thread([weakSelf,
+                 token,
+                 cancelFlag,
+                 compW,
+                 compH,
+                 compPixels = std::move(compPixels),
+                 targetPatchSize,
+                 needVlPrompt,
+                 promptOnly]() mutable {
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // 1. 构建用于后处理亚像素配准与低频色调保真的参考图（大图限制最大边 <= 3200px）
+        const int refMaxEdge = 3200;
+        int refW = targetPatchSize.width();
+        int refH = targetPatchSize.height();
+        if (std::max(refW, refH) > refMaxEdge) {
+            const double sc = static_cast<double>(refMaxEdge) / static_cast<double>(std::max(refW, refH));
+            refW = std::max(1, static_cast<int>(std::lround(refW * sc)));
+            refH = std::max(1, static_cast<int>(std::lround(refH * sc)));
+        }
+
+        std::vector<std::uint8_t> refPremul;
+        if (!promptOnly) {
+            if (compW == refW && compH == refH) {
+                refPremul = compPixels;
+            } else {
+                refPremul.resize(static_cast<std::size_t>(refW) * refH * 4U);
+                algo::resizeRgba8Premul(
+                    compPixels.data(), compW, compH, compW * 4, refW, refH, refPremul.data(), refW * 4);
+            }
+        }
+
+        auto premulToFlatRgbImage = [](const std::uint8_t* premul, int w, int h) -> QImage {
+            QImage out(w, h, QImage::Format_RGB888);
+            constexpr int kBg = 242;
+            for (int y = 0; y < h; ++y) {
+                const std::uint8_t* srcRow = premul + static_cast<std::size_t>(y) * w * 4U;
+                std::uint8_t* dstRow = out.scanLine(y);
+                for (int x = 0; x < w; ++x) {
+                    const int a = static_cast<int>(srcRow[x * 4 + 3]);
+                    if (a == 255) {
+                        dstRow[x * 3 + 0] = srcRow[x * 4 + 0];
+                        dstRow[x * 3 + 1] = srcRow[x * 4 + 1];
+                        dstRow[x * 3 + 2] = srcRow[x * 4 + 2];
+                    } else if (a == 0) {
+                        dstRow[x * 3 + 0] = kBg;
+                        dstRow[x * 3 + 1] = kBg;
+                        dstRow[x * 3 + 2] = kBg;
+                    } else {
+                        const int invA = 255 - a;
+                        dstRow[x * 3 + 0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(srcRow[x * 4 + 0]) + (kBg * invA + 127) / 255, 0, 255));
+                        dstRow[x * 3 + 1] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(srcRow[x * 4 + 1]) + (kBg * invA + 127) / 255, 0, 255));
+                        dstRow[x * 3 + 2] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(srcRow[x * 4 + 2]) + (kBg * invA + 127) / 255, 0, 255));
+                    }
+                }
+            }
+            return out;
+        };
+
+        // 2. 编码上传给 Seedream 5.5 的干净输入图（保留原始清晰度 <= 2400px，让 Seedream 自行发挥超清重建能力）
+        QByteArray uploadBytes;
+        QString uploadMime;
+        if (!promptOnly) {
+            constexpr int kMaxUploadEdge = 2400;
+            int upW = compW;
+            int upH = compH;
+            std::vector<std::uint8_t> upPremul;
+            const std::uint8_t* upPtr = compPixels.data();
+            if (std::max(upW, upH) > kMaxUploadEdge) {
+                const double sc = static_cast<double>(kMaxUploadEdge) / static_cast<double>(std::max(upW, upH));
+                upW = std::max(1, static_cast<int>(std::lround(upW * sc)));
+                upH = std::max(1, static_cast<int>(std::lround(upH * sc)));
+                upPremul.resize(static_cast<std::size_t>(upW) * upH * 4U);
+                algo::resizeRgba8Premul(compPixels.data(), compW, compH, compW * 4, upW, upH, upPremul.data(), upW * 4);
+                upPtr = upPremul.data();
+            }
+            const QImage upRgb = premulToFlatRgbImage(upPtr, upW, upH);
+            QBuffer buf(&uploadBytes);
+            buf.open(QIODevice::WriteOnly);
+            if (static_cast<std::int64_t>(upW) * upH <= 2200000LL) {
+                upRgb.save(&buf, "PNG");
+                uploadMime = QStringLiteral("image/png");
+            } else {
+                upRgb.save(&buf, "JPEG", 95);
+                uploadMime = QStringLiteral("image/jpeg");
+            }
+        }
+
+        // 3. 编码发给 VL 诊断的紧凑缩略图（<= 1280px JPEG，秒级上传）
+        QByteArray vlBytes;
+        if (needVlPrompt) {
+            constexpr int kMaxVlEdge = 1280;
+            int vlW = compW;
+            int vlH = compH;
+            std::vector<std::uint8_t> vlPremul;
+            const std::uint8_t* vlPtr = compPixels.data();
+            if (std::max(vlW, vlH) > kMaxVlEdge) {
+                const double sc = static_cast<double>(kMaxVlEdge) / static_cast<double>(std::max(vlW, vlH));
+                vlW = std::max(1, static_cast<int>(std::lround(vlW * sc)));
+                vlH = std::max(1, static_cast<int>(std::lround(vlH * sc)));
+                vlPremul.resize(static_cast<std::size_t>(vlW) * vlH * 4U);
+                algo::resizeRgba8Premul(compPixels.data(), compW, compH, compW * 4, vlW, vlH, vlPremul.data(), vlW * 4);
+                vlPtr = vlPremul.data();
+            }
+            const QImage vlRgb = premulToFlatRgbImage(vlPtr, vlW, vlH);
+            QBuffer buf(&vlBytes);
+            buf.open(QIODevice::WriteOnly);
+            vlRgb.save(&buf, "JPEG", 90);
+        }
+
+        if (cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        QMetaObject::invokeMethod(
+            qApp,
+            [weakSelf,
+             token,
+             uploadBytes = std::move(uploadBytes),
+             uploadMime,
+             vlBytes = std::move(vlBytes),
+             refPremul = std::move(refPremul)]() mutable {
+                if (!weakSelf || token != weakSelf->m_hdJobToken || !weakSelf->m_pendingHdJob.active) {
+                    return;
+                }
+                weakSelf->m_hdWorkerBusy = false;
+                weakSelf->m_pendingHdJob.uploadImageBytes = std::move(uploadBytes);
+                weakSelf->m_pendingHdJob.uploadImageMime = uploadMime;
+                weakSelf->m_pendingHdJob.refTargetRgba8Premul = std::move(refPremul);
+
+                if (weakSelf->m_pendingHdJob.needVlPrompt) {
+                    ai::AiRestorePromptRequest pReq;
+                    pReq.imageBytes = std::move(vlBytes);
+                    pReq.mimeType = QStringLiteral("image/jpeg");
+                    pReq.scene = ai::RestorePromptScene::HdEnhance;
+                    pReq.hdMode = weakSelf->m_pendingHdJob.mode;
+                    pReq.userGuidance = weakSelf->m_pendingHdJob.userPrompt;
+                    pReq.enableReasoning = true;
+                    weakSelf->m_aiPromptProvider->submitGeneratePrompt(pReq);
+                } else {
+                    const QString finalPrompt = weakSelf->m_pendingHdJob.userPrompt.isEmpty()
+                        ? ai::OnlineApiRestorePromptProvider::defaultHdEnhanceDirectPrompt(weakSelf->m_pendingHdJob.mode)
+                        : weakSelf->m_pendingHdJob.userPrompt;
+                    weakSelf->dispatchHdRestoreStage2(finalPrompt);
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
+
+    return true;
+}
+
+void PaintingRestoreWorkspace::dispatchHdRestoreStage2(const QString& prompt)
+{
+    if (!m_pendingHdJob.active || !m_aiProvider) {
+        return;
+    }
+
+    const QString finalPrompt = prompt.trimmed().isEmpty()
+        ? ai::OnlineApiRestorePromptProvider::defaultHdEnhanceDirectPrompt(m_pendingHdJob.mode)
+        : prompt.trimmed();
+
+    ai::AiRestoreRequest req;
+    req.roiImagePng = std::move(m_pendingHdJob.uploadImageBytes);
+    req.roiImageMimeType = m_pendingHdJob.uploadImageMime;
+    req.roiBounds = m_pendingHdJob.srcCanvasRect;
+    req.apiImageSize = m_pendingHdJob.apiImageSize;
+    req.prompt = finalPrompt;
+    req.strength = 0.75f;
+
+    m_aiProvider->submitRestore(req);
+}
+
+void PaintingRestoreWorkspace::onHdPromptProgress(int percent, const QString& statusText)
+{
+    if (!m_pendingHdJob.active) {
+        return;
+    }
+    const int pct = m_pendingHdJob.promptOnly
+        ? std::clamp(percent, 8, 96)
+        : (8 + (std::clamp(percent, 0, 100) * 30) / 100);
+    const QString text = m_pendingHdJob.promptOnly
+        ? (statusText.trimmed().isEmpty() ? QStringLiteral("正在诊断画质并生成高清修复指令...") : statusText.trimmed())
+        : (statusText.trimmed().isEmpty()
+               ? QStringLiteral("步骤 1/2：正在诊断画质并生成高清修复指令...")
+               : QStringLiteral("步骤 1/2：%1").arg(statusText.trimmed()));
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        hdTool->setBusyState(true, text);
+    }
+    if (m_inspector) {
+        m_inspector->setHdBusyState(true, pct, text);
+    }
+}
+
+void PaintingRestoreWorkspace::onHdPromptCompleted(const ai::AiRestorePromptResult& result)
+{
+    if (!m_pendingHdJob.active) {
+        return;
+    }
+    auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore));
+    if (result.cancelled) {
+        onCancelHdRestore();
+        return;
+    }
+
+    if (!result.ok || result.generatedPrompt.trimmed().isEmpty()) {
+        const QString err = result.errorMessage.trimmed().isEmpty()
+            ? QStringLiteral("生成高清诊断指令失败，请检查网络与 AI 配置。")
+            : QStringLiteral("生成高清诊断指令失败：%1").arg(result.errorMessage.trimmed());
+        onCancelHdRestore();
+        if (m_inspector) {
+            m_inspector->setHdStatusMessage(err, true);
+        }
+        return;
+    }
+
+    const QString generatedPrompt = result.generatedPrompt.trimmed();
+    m_lastAutoHdPrompt = generatedPrompt;
+    m_lastAutoHdMode = m_pendingHdJob.mode;
+    if (hdTool) {
+        hdTool->setCustomPrompt(generatedPrompt);
+    }
+
+    if (m_pendingHdJob.promptOnly) {
+        m_pendingHdJob = PendingHdJob{};
+        if (hdTool) {
+            hdTool->setBusyState(false);
+        }
+        if (m_inspector) {
+            m_inspector->setHdBusyState(false);
+            m_inspector->setHdStatusMessage(QStringLiteral("高清诊断指令已生成，可微调后点击「执行高清修复」"), false);
+        }
+        return;
+    }
+
+    const QString stage2Text = QStringLiteral("步骤 2/2：正在调用 %1 执行 %2×%3 高清像素重建...")
+                                   .arg(m_pendingHdJob.modelName)
+                                   .arg(m_pendingHdJob.apiImageSize.width())
+                                   .arg(m_pendingHdJob.apiImageSize.height());
+    if (hdTool) {
+        hdTool->setBusyState(true, stage2Text);
+    }
+    if (m_inspector) {
+        m_inspector->setHdBusyState(true, 40, stage2Text);
+    }
+    dispatchHdRestoreStage2(generatedPrompt);
+}
+
+void PaintingRestoreWorkspace::onHdRestoreProgress(int percent, const QString& statusText)
+{
+    if (!m_pendingHdJob.active) {
+        return;
+    }
+    const int clamped = std::clamp(percent, 0, 100);
+    const int displayPct = m_pendingHdJob.needVlPrompt
+        ? (40 + (clamped * 48) / 100)
+        : (10 + (clamped * 78) / 100);
+    const QString text = (m_pendingHdJob.needVlPrompt && !statusText.trimmed().isEmpty())
+        ? QStringLiteral("步骤 2/2：%1").arg(statusText.trimmed())
+        : statusText;
+    if (auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore))) {
+        hdTool->setBusyState(true, text);
+    }
+    if (m_inspector) {
+        m_inspector->setHdBusyState(true, displayPct, text);
+    }
+}
+
+void PaintingRestoreWorkspace::onHdRestoreCompleted(const ai::AiRestoreResult& result)
+{
+    if (!m_pendingHdJob.active) {
+        return;
+    }
+    auto* hdTool = dynamic_cast<editor::HdRestoreTool*>(m_toolManager->tool(editor::ToolId::HdRestore));
+
+    if (!result.ok) {
+        const QString err = result.errorMessage.trimmed().isEmpty()
+            ? QStringLiteral("高清修复请求失败。")
+            : result.errorMessage.trimmed();
+        onCancelHdRestore();
+        if (m_inspector) {
+            m_inspector->setHdStatusMessage(err, true);
+        }
+        return;
+    }
+
+    if (!m_document || m_document->canvasSize() != m_pendingHdJob.origCanvasSize) {
+        onCancelHdRestore();
+        return;
+    }
+
+    const QString postText = QStringLiteral("正在后台执行亚像素配准、色调锚定与分块写入...");
+    if (hdTool) {
+        hdTool->setBusyState(true, postText);
+    }
+    if (m_inspector) {
+        m_inspector->setHdBusyState(true, 90, postText);
+    }
+
+    const std::uint64_t token = m_hdJobToken;
+    auto cancelFlag = m_hdCancelFlag;
+    QPointer<PaintingRestoreWorkspace> weakSelf(this);
+    const QByteArray restoredBytes = result.restoredImagePng;
+    PendingHdJob job = std::move(m_pendingHdJob);
+    m_pendingHdJob = PendingHdJob{};
+    m_hdWorkerBusy = true;
+
+    std::thread([weakSelf, token, cancelFlag, restoredBytes, job = std::move(job)]() mutable {
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        QImage decoded = QImage::fromData(restoredBytes);
+        if (decoded.isNull()) {
+            QMetaObject::invokeMethod(
+                qApp,
+                [weakSelf, token]() {
+                    if (!weakSelf || token != weakSelf->m_hdJobToken) {
+                        return;
+                    }
+                    weakSelf->m_hdWorkerBusy = false;
+                    weakSelf->m_hdCancelFlag.reset();
+                    if (auto* t = dynamic_cast<editor::HdRestoreTool*>(weakSelf->m_toolManager->tool(editor::ToolId::HdRestore))) {
+                        t->setBusyState(false);
+                    }
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setHdBusyState(false);
+                        weakSelf->m_inspector->setHdStatusMessage(QStringLiteral("高清修复返回图像解码失败。"), true);
+                    }
+                },
+                Qt::QueuedConnection);
+            return;
+        }
+
+        // 1. 保持比例中心裁剪并 Lanczos4 精确定位至目标尺寸
+        const QSize targetSize = job.finalPatchRect.size();
+        const double targetAspect = static_cast<double>(targetSize.width()) / static_cast<double>(std::max(1, targetSize.height()));
+        const double decAspect = static_cast<double>(decoded.width()) / static_cast<double>(std::max(1, decoded.height()));
+        if (std::fabs(decAspect - targetAspect) > 0.01) {
+            if (decAspect > targetAspect) {
+                const int keepW = std::clamp(static_cast<int>(std::lround(decoded.height() * targetAspect)), 1, decoded.width());
+                decoded = decoded.copy((decoded.width() - keepW) / 2, 0, keepW, decoded.height());
+            } else {
+                const int keepH = std::clamp(static_cast<int>(std::lround(decoded.width() / targetAspect)), 1, decoded.height());
+                decoded = decoded.copy(0, (decoded.height() - keepH) / 2, decoded.width(), keepH);
+            }
+        }
+
+        QImage premulDecoded = (decoded.format() == QImage::Format_RGBA8888_Premultiplied)
+            ? decoded
+            : decoded.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+
+        // 对超大图（> 3200px）在 <= 3200px 工作分辨率下完成配准与色调锚定后再放大写入，避免 1GB 峰值内存
+        const int workW = (std::max(targetSize.width(), targetSize.height()) > 3200)
+            ? static_cast<int>(std::lround(targetSize.width() * (3200.0 / std::max(targetSize.width(), targetSize.height()))))
+            : targetSize.width();
+        const int workH = (std::max(targetSize.width(), targetSize.height()) > 3200)
+            ? static_cast<int>(std::lround(targetSize.height() * (3200.0 / std::max(targetSize.width(), targetSize.height()))))
+            : targetSize.height();
+
+        std::vector<std::uint8_t> workHd(static_cast<std::size_t>(workW) * workH * 4U, 0);
+        if (premulDecoded.width() == workW && premulDecoded.height() == workH) {
+            for (int y = 0; y < workH; ++y) {
+                std::memcpy(
+                    workHd.data() + static_cast<std::size_t>(y) * workW * 4U,
+                    premulDecoded.constScanLine(y),
+                    static_cast<std::size_t>(workW) * 4U);
+            }
+        } else {
+            algo::resizeRgba8Premul(
+                premulDecoded.constBits(),
+                premulDecoded.width(),
+                premulDecoded.height(),
+                premulDecoded.bytesPerLine(),
+                workW,
+                workH,
+                workHd.data(),
+                workW * 4);
+        }
+
+        double shiftX = 0.0;
+        double shiftY = 0.0;
+        if (job.refTargetRgba8Premul.size() == workHd.size()) {
+            algo::alignHdRestoredFullImage(
+                job.refTargetRgba8Premul.data(),
+                workHd.data(),
+                workW,
+                workH,
+                &shiftX,
+                &shiftY);
+            if (job.preserveTone) {
+                algo::anchorHdLowFreqToneToOriginal(
+                    job.refTargetRgba8Premul.data(),
+                    workHd.data(),
+                    workW,
+                    workH,
+                    0.82f);
+            }
+        }
+
+        if (cancelFlag && cancelFlag->load(std::memory_order_acquire)) {
+            return;
+        }
+
+        // 2. 若是「仅当前视口」模式，对严格位于画布内部的四边施加余弦羽化，缩小看全景零矩形接缝
+        const bool featherLeft = (job.scope == ai::HdRestoreScope::CurrentViewport) && (job.finalPatchRect.left() > 0);
+        const bool featherTop = (job.scope == ai::HdRestoreScope::CurrentViewport) && (job.finalPatchRect.top() > 0);
+        const bool featherRight = (job.scope == ai::HdRestoreScope::CurrentViewport)
+            && (job.finalPatchRect.right() + 1 < job.finalCanvasSize.width());
+        const bool featherBottom = (job.scope == ai::HdRestoreScope::CurrentViewport)
+            && (job.finalPatchRect.bottom() + 1 < job.finalCanvasSize.height());
+
+        auto hdDevice = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+        if (workW == targetSize.width() && workH == targetSize.height()) {
+            if (featherLeft || featherTop || featherRight || featherBottom) {
+                const int fPx = std::clamp(std::min(workW, workH) / 16, 12, 36);
+                algo::applyViewportEdgeFeatherAlpha(
+                    workHd.data(), workW, workH, workW * 4, featherLeft, featherTop, featherRight, featherBottom, fPx);
+            }
+            hdDevice->writeRect(job.finalPatchRect, workHd.data(), workW * 4);
+        } else {
+            // 超大画布：按分带逐行 Lanczos4 放回目标矩形，控制内存峰值
+            std::vector<std::uint8_t> finalBuf(static_cast<std::size_t>(targetSize.width()) * targetSize.height() * 4U);
+            algo::resizeRgba8Premul(
+                workHd.data(), workW, workH, workW * 4,
+                targetSize.width(), targetSize.height(), finalBuf.data(), targetSize.width() * 4);
+            if (featherLeft || featherTop || featherRight || featherBottom) {
+                const int fPx = std::clamp(std::min(targetSize.width(), targetSize.height()) / 16, 16, 48);
+                algo::applyViewportEdgeFeatherAlpha(
+                    finalBuf.data(), targetSize.width(), targetSize.height(), targetSize.width() * 4,
+                    featherLeft, featherTop, featherRight, featherBottom, fPx);
+            }
+            hdDevice->writeRect(job.finalPatchRect, finalBuf.data(), targetSize.width() * 4);
+        }
+
+        const qint64 elapsedMs = std::max<qint64>(1, QDateTime::currentMSecsSinceEpoch() - job.startMs);
+        QMetaObject::invokeMethod(
+            qApp,
+            [weakSelf, token, job = std::move(job), hdDevice = std::move(hdDevice), shiftX, shiftY, elapsedMs]() mutable {
+                if (!weakSelf || token != weakSelf->m_hdJobToken) {
+                    return;
+                }
+                weakSelf->m_hdWorkerBusy = false;
+                weakSelf->m_hdCancelFlag.reset();
+
+                auto* t = dynamic_cast<editor::HdRestoreTool*>(
+                    weakSelf->m_toolManager->tool(editor::ToolId::HdRestore));
+                if (t) {
+                    t->setBusyState(false);
+                }
+                if (weakSelf->m_inspector) {
+                    weakSelf->m_inspector->setHdBusyState(false);
+                }
+
+                if (!weakSelf->m_document || weakSelf->m_document->canvasSize() != job.origCanvasSize) {
+                    return;
+                }
+
+                QString tag = QStringLiteral("高清修复");
+                if (job.scope == ai::HdRestoreScope::CurrentViewport) {
+                    tag = QStringLiteral("高清修复 (视口 %1×%2)")
+                              .arg(job.finalPatchRect.width())
+                              .arg(job.finalPatchRect.height());
+                } else if (job.willUpscaleCanvas) {
+                    tag = QStringLiteral("高清修复 (%1×%2)")
+                              .arg(job.finalCanvasSize.width())
+                              .arg(job.finalCanvasSize.height());
+                } else if (job.preset == ai::HdRestoreResolutionPreset::Res3K) {
+                    tag = QStringLiteral("高清修复 (3K)");
+                } else if (job.preset == ai::HdRestoreResolutionPreset::Res2K) {
+                    tag = QStringLiteral("高清修复 (2K)");
+                }
+
+                QUuid createdId;
+                const bool applied = weakSelf->m_document->applyHdRestoreResult(
+                    job.finalCanvasSize,
+                    std::move(hdDevice),
+                    job.strength01,
+                    tag,
+                    &createdId);
+
+                if (!applied || createdId.isNull()) {
+                    if (weakSelf->m_inspector) {
+                        weakSelf->m_inspector->setHdStatusMessage(QStringLiteral("应用高清修复结果失败。"), true);
+                    }
+                    return;
+                }
+
+                if (job.willUpscaleCanvas && weakSelf->m_canvasViewport) {
+                    weakSelf->m_canvasViewport->fitToViewport();
+                }
+
+                weakSelf->m_lastHdResultLayerId = createdId;
+                weakSelf->m_hdCompareHidLayer = false;
+                if (t) {
+                    t->setResultLayerId(createdId);
+                    t->setInteractionMode(editor::HdRestoreInteractionMode::Review);
+                    t->setCurtainRatio(0.5);
+                    t->setCurtainEnabled(true); // 完成后自动开启卷帘分屏对比
+                }
+
+                QString summary = job.willUpscaleCanvas
+                    ? QStringLiteral("高清修复完成：画布已超分至 %1×%2（耗时 %3 s），拖动画布卷帘可对比细节。")
+                          .arg(job.finalCanvasSize.width())
+                          .arg(job.finalCanvasSize.height())
+                          .arg(static_cast<double>(elapsedMs) / 1000.0, 0, 'f', 1)
+                    : QStringLiteral("高清修复完成（输出 %1×%2，耗时 %3 s），拖动画布卷帘可对比前后效果。")
+                          .arg(job.apiImageSize.width())
+                          .arg(job.apiImageSize.height())
+                          .arg(static_cast<double>(elapsedMs) / 1000.0, 0, 'f', 1);
+                if (std::hypot(shiftX, shiftY) >= 0.3) {
+                    summary += QStringLiteral("（已自动对齐偏移 %1,%2 px）")
+                                   .arg(shiftX, 0, 'f', 1)
+                                   .arg(shiftY, 0, 'f', 1);
+                }
+                if (weakSelf->m_inspector) {
+                    weakSelf->m_inspector->setHdStatusMessage(summary, false);
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
 }
 
 } // namespace yh::mod

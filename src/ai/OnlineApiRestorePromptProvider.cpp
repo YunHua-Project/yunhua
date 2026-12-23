@@ -194,6 +194,66 @@ QString OnlineApiRestorePromptProvider::localInpaintSystemPrompt(
         .arg(intentRule);
 }
 
+QString OnlineApiRestorePromptProvider::hdEnhanceSystemPrompt(HdRestoreMode mode)
+{
+    QString modeDirective;
+    switch (mode) {
+    case HdRestoreMode::CleanAndEnhance:
+        modeDirective = QStringLiteral(
+            "修复档位（高清去瑕）：在全画面超清锐化、去除模糊与压缩噪点的基础上，顺带清除图中真实存在的污渍、斑点、折痕、划痕或灰尘；"
+            "仅清除瑕疵并还原其原本干净的底色与图案，严禁改变整幅画的色彩鲜艳度、对比度或画风。");
+        break;
+    case HdRestoreMode::DeepReconstruct:
+        modeDirective = QStringLiteral(
+            "修复档位（深度重构）：针对低分辨率、严重失焦或重度压缩模糊的图像，强力去除模糊、块状噪点与锯齿，深度重建极其清晰锐利的线条轮廓、五官眉眼、服饰花纹与细腻细节，"
+            "同时严格忠实于原图的色彩饱和度、明暗反差、构图比例与原始媒介风格，严禁擅自更改内容或套用做旧滤镜。");
+        break;
+    case HdRestoreMode::FidelityEnhance:
+    default:
+        modeDirective = QStringLiteral(
+            "修复档位（保真提清·变清晰）：专注最纯粹的高清像素重建——彻底消除模糊、JPEG 压缩噪点、锯齿与轻微朦胧感，显著提升画面通透度与边缘锐度，"
+            "让原有线条、人物五官、纹饰图案和色块边界变得极度清晰干净；严格保持原图的色彩饱和度、纯白高光、深黑暗部、构图造型与原始材质完全不变。");
+        break;
+    }
+
+    return QStringLiteral(
+        "你是超高清图像像素修复（变清晰）提示词专家。你的任务是仔细观察输入图像，输出一段可直接交给 Seedream 5.5 执行的超清画质增强中文指令。\n"
+        "\n"
+        "%1\n"
+        "\n"
+        "请严格遵循以下 4 项原则组织指令：\n"
+        "1. 只修画质退化、绝不改风格材质：准确点出图中实际存在的模糊、压缩噪点、锯齿或灰雾；**严禁臆造或额外添加原图不存在的宣纸纹理、绢本织纹、做旧包浆、泛黄底色或颗粒滤镜**（若原图色彩鲜艳明快、黑白通透，必须明确要求保持同样鲜艳通透的高对比色彩，严禁压低饱和度或做旧发灰）。\n"
+        "2. 具象化超清细节锐化：结合画面真实内容（如人物眉眼须发、铠甲衣纹花饰、云纹线条、花鸟山水笔触或文字笔画），要求边缘锐利清晰、纹理细腻逼真、画面干净通透。\n"
+        "3. 强制保护敏感结构不变形：若画面含文字题跋、印章或人物五官，明确要求严格保持原有字形笔画、印文与五官神态，严禁乱码改字或篡改造型。\n"
+        "4. 严格锁定构图与明暗色相：明确要求与原图构图位置、曝光对比、白平衡和色彩鲜艳度高度一致。\n"
+        "\n"
+        "输出规范：\n"
+        "- 只输出一段连贯、可直接作为图像编辑模型输入的高清修复指令正文，字数控制在 110~180 字。\n"
+        "- 严禁输出分析过程、客套话、编号列表、Markdown 符号或“图1/图2”字样。")
+        .arg(modeDirective);
+}
+
+QString OnlineApiRestorePromptProvider::defaultHdEnhanceDirectPrompt(HdRestoreMode mode)
+{
+    switch (mode) {
+    case HdRestoreMode::CleanAndEnhance:
+        return QStringLiteral(
+            "对整张图片进行超高清像素修复（变清晰+去瑕）：彻底消除模糊、JPEG 压缩噪点、锯齿与灰雾，清理真实存在的细碎污渍、斑点与折痕；"
+            "将画面中所有线条轮廓、人物五官须发、服饰花纹与文字笔画高清锐化至细腻通透的像素画质。"
+            "严格保持原图的色彩鲜艳度、纯白高光、深黑暗部、构图造型与原始风格材质完全一致，严禁做旧泛黄、严禁压低饱和度、严禁额外叠加纸纹或蒙版滤镜，严禁改字变形。");
+    case HdRestoreMode::DeepReconstruct:
+        return QStringLiteral(
+            "对这张模糊低清图片进行深度超高清像素重构：强力消除失焦模糊、严重压缩块噪与边缘锯齿，深度还原极其锐利清晰的线条细节、人物五官神态、精细纹饰图案与通透质感。"
+            "必须严格忠实于原图的构图比例、明暗反差、色彩鲜艳度与原始画风，严禁做旧发灰、严禁泛黄变暗、严禁叠加任何原图没有的纸绢做旧纹理，严禁增删画面元素或改写原有文字。");
+    case HdRestoreMode::FidelityEnhance:
+    default:
+        return QStringLiteral(
+            "对这张图片执行超高保真像素级高清修复（变清晰）：彻底去除模糊、JPEG 压缩噪点与锯齿，大幅提升画面清晰度、通透度与边缘锐利度，"
+            "让每一根线条轮廓、人物五官、精细纹饰与文字细节都清晰分明。严格保持原图原本的色彩鲜艳度、饱和度、纯白高光、深黑暗部、构图造型与原始材质完全不变，"
+            "严禁做旧泛黄、严禁降低对比度、严禁额外添加任何纸纹/绢纹/做旧滤镜，严禁篡改任何内容或文字。");
+    }
+}
+
 QString OnlineApiRestorePromptProvider::sanitizeGeneratedPrompt(const QString& rawText)
 {
     QString cleaned = rawText.trimmed();
@@ -292,6 +352,7 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
         : request.mimeType.trimmed();
 
     const bool isLocalInpaint = (request.scene == RestorePromptScene::LocalInpaint);
+    const bool isHdEnhance = (request.scene == RestorePromptScene::HdEnhance);
     const bool hasContextImage = isLocalInpaint && !request.contextImageBytes.isEmpty();
     const bool singleImageTarget = isLocalInpaint && request.singleImageEditTarget;
     const QString dataUri = QStringLiteral("data:%1;base64,%2")
@@ -327,6 +388,14 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
             userPrompt += QStringLiteral("\n用户补充意图：「%1」，请结合画面实际情况将其自然融入修复指令。")
                               .arg(request.userGuidance.trimmed());
         }
+    } else if (isHdEnhance) {
+        userPrompt = QStringLiteral(
+            "请仔细观察这幅输入书画的真实清晰度、噪点模糊情况与敏感细节（题跋文字、印章、人物五官、笔墨材质），"
+            "按规范直接输出一段可直接交给 Seedream 5.5 执行的超高清像素修复中文指令正文。");
+        if (!request.userGuidance.trimmed().isEmpty()) {
+            userPrompt += QStringLiteral("\n用户补充要求：「%1」，请在保护原画结构的前提下融入指令。")
+                              .arg(request.userGuidance.trimmed());
+        }
     } else {
         userPrompt = QStringLiteral(
             "请仔细观察这张输入图片，按规范直接输出一段可直接交给图像编辑模型执行的中文修复指令正文。");
@@ -338,9 +407,13 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
 
     QJsonObject sysMsg;
     sysMsg[QStringLiteral("role")] = QStringLiteral("system");
-    sysMsg[QStringLiteral("content")] = isLocalInpaint
-        ? localInpaintSystemPrompt(request.intent, singleImageTarget, hasContextImage)
-        : defaultSystemPrompt();
+    if (isLocalInpaint) {
+        sysMsg[QStringLiteral("content")] = localInpaintSystemPrompt(request.intent, singleImageTarget, hasContextImage);
+    } else if (isHdEnhance) {
+        sysMsg[QStringLiteral("content")] = hdEnhanceSystemPrompt(request.hdMode);
+    } else {
+        sysMsg[QStringLiteral("content")] = defaultSystemPrompt();
+    }
 
     QJsonArray userContent;
     if (hasContextImage) {
@@ -392,7 +465,7 @@ void OnlineApiRestorePromptProvider::submitGeneratePrompt(const AiRestorePromptR
     userMsg[QStringLiteral("content")] = userContent;
 
     const bool useArkSeed = isArkDoubaoSeedModel(url, modelName);
-    const bool enableSeedReasoning = useArkSeed && isLocalInpaint && request.enableReasoning;
+    const bool enableSeedReasoning = useArkSeed && (isLocalInpaint || isHdEnhance) && request.enableReasoning;
 
     QJsonObject body;
     body[QStringLiteral("model")] = modelName;

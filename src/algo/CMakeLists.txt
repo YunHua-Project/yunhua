@@ -27,8 +27,15 @@ add_library(yunhua_algo STATIC
     ColorRangeOps.cpp
     HealingOps.h
     HealingOps.cpp
+    HdRestoreOps.h
+    HdRestoreOps.cpp
     LayerExtractionOps.h
     LayerExtractionOps.cpp
+    matting/AiMattingTypes.h
+    matting/AiMattingRuntime.h
+    matting/AiMattingRuntime.cpp
+    matting/AlphaMattingOps.h
+    matting/AlphaMattingOps.cpp
     SelectionOps.h
     SelectionOps.cpp
     TransformOps.h

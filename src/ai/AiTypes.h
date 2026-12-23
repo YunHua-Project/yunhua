@@ -72,6 +72,24 @@ struct AiRestorePromptConfig {
 enum class RestorePromptScene {
     FullImage = 0,    // 整图修复（古籍修复：沿用 4 维度修复指令专家提示词）
     LocalInpaint = 1, // 局部修补（书画修复：中景+局部双视野定位，输出精准正面单图修复指令）
+    HdEnhance = 2,    // 高清修复（书画像素级超清重建：诊断画质退化并声明保护题跋/印章/五官）
+};
+
+enum class HdRestoreMode {
+    FidelityEnhance = 0, // 保真提清（默认：去模糊/去噪/锐化墨线纸纹，零篡改）
+    CleanAndEnhance = 1, // 高清去瑕（提清 + 清理细碎霉斑/折痕/灰尘与褪色发灰）
+    DeepReconstruct = 2, // 深度重构（重度模糊/低像素翻拍深度纹理重建）
+};
+
+enum class HdRestoreScope {
+    FullImage = 0,       // 整幅画面（单次 2K/3K 高清修复，低清图可同步超分放大画布）
+    CurrentViewport = 1, // 仅当前视口（超大图/1GB长卷 1:1 高清精修当前可见区域）
+};
+
+enum class HdRestoreResolutionPreset {
+    Original = 0, // 原尺寸精修（不放大）
+    Res2K = 1,    // 2K 高清（约 4MP 保比例对齐）
+    Res3K = 2,    // 3K 超清（约 8.29MP 最高清晰度）
 };
 
 enum class RestoreIntent {
@@ -91,6 +109,7 @@ struct AiRestorePromptRequest {
     QRect normalizedContextRoiBox1000; // 可选：局部 ROI 在中景图中的归一化包围盒 [0..1000]
     RestorePromptScene scene = RestorePromptScene::FullImage;
     RestoreIntent intent = RestoreIntent::Auto;
+    HdRestoreMode hdMode = HdRestoreMode::FidelityEnhance;
     bool singleImageEditTarget = true; // true = 为 Seedream 纯单图编辑生成正面指令（不提及图1/图2/彩色标记）
     bool enableReasoning = true;       // LocalInpaint 场景默认开启低深度思考（reasoning_effort=low）提升定位准确度
     QRect normalizedMaskBox1000;       // 可选：目标区域在局部 ROI 中的归一化包围盒 [0..1000]

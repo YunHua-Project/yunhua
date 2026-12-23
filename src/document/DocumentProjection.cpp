@@ -35,7 +35,8 @@ struct GroupRenderNode {
 std::vector<GroupRenderNode> collectVisibleGroups(
     const Document& doc,
     std::size_t mipLevel,
-    double scale)
+    double scale,
+    const QUuid& excludeLayerId = QUuid())
 {
     std::vector<GroupRenderNode> result;
     // m_groups 按 Z 轴从底到顶存储 (0 = 最底层，back = 最顶层)
@@ -52,6 +53,9 @@ std::vector<GroupRenderNode> collectVisibleGroups(
 
         for (const auto& child : group->children()) {
             if (!child || !child->isVisible() || child->opacity() <= 0.0f) {
+                continue;
+            }
+            if (!excludeLayerId.isNull() && child->id() == excludeLayerId) {
                 continue;
             }
             if (child->type() != LayerType::Raster) {
@@ -293,7 +297,8 @@ QSize DocumentProjection::levelSizeForCanvas(const QSize& canvasSize, std::size_
 CompositeBuffer DocumentProjection::compositeViewportRegion(
     const Document& doc,
     double displayScale,
-    const QRect& visibleCanvasRect) const
+    const QRect& visibleCanvasRect,
+    const QUuid& excludeLayerId) const
 {
     const QSize canvasSize = doc.canvasSize();
     if (!canvasSize.isValid() || canvasSize.isEmpty()) {
@@ -312,13 +317,17 @@ CompositeBuffer DocumentProjection::compositeViewportRegion(
             continue;
         }
         for (const auto& child : group->children()) {
-            if (child && child->isVisible() && child->type() == LayerType::Raster && child->hasVisualContent()) {
-                const auto* raster = static_cast<const RasterLayer*>(child.get());
-                const std::size_t maxLvl = raster->pyramid()->levelCount() > 0
-                    ? raster->pyramid()->levelCount() - 1
-                    : 0;
-                mipLevel = std::min(mipLevel, maxLvl);
+            if (!child || !child->isVisible() || child->type() != LayerType::Raster || !child->hasVisualContent()) {
+                continue;
             }
+            if (!excludeLayerId.isNull() && child->id() == excludeLayerId) {
+                continue;
+            }
+            const auto* raster = static_cast<const RasterLayer*>(child.get());
+            const std::size_t maxLvl = raster->pyramid()->levelCount() > 0
+                ? raster->pyramid()->levelCount() - 1
+                : 0;
+            mipLevel = std::min(mipLevel, maxLvl);
         }
     }
 
@@ -330,7 +339,7 @@ CompositeBuffer DocumentProjection::compositeViewportRegion(
     const int x1 = std::clamp(static_cast<int>(std::ceil((clippedCanvas.right() + 1) * scale)) - 1, x0, lvlSize.width() - 1);
     const int y1 = std::clamp(static_cast<int>(std::ceil((clippedCanvas.bottom() + 1) * scale)) - 1, y0, lvlSize.height() - 1);
 
-    return compositeLevelRegion(doc, mipLevel, QRect(QPoint(x0, y0), QPoint(x1, y1)));
+    return compositeLevelRegion(doc, mipLevel, QRect(QPoint(x0, y0), QPoint(x1, y1)), true, false, excludeLayerId);
 }
 
 CompositeBuffer DocumentProjection::compositeLevelRegion(
@@ -338,7 +347,8 @@ CompositeBuffer DocumentProjection::compositeLevelRegion(
     std::size_t mipLevel,
     const QRect& levelRect,
     bool applyPostEffects,
-    bool exactColorGrading) const
+    bool exactColorGrading,
+    const QUuid& excludeLayerId) const
 {
     CompositeBuffer out;
     const QSize canvasSize = doc.canvasSize();
@@ -353,7 +363,7 @@ CompositeBuffer DocumentProjection::compositeLevelRegion(
     }
 
     const double scale = 1.0 / static_cast<double>(1ULL << std::min<std::size_t>(mipLevel, 16));
-    const std::vector<GroupRenderNode> groups = collectVisibleGroups(doc, mipLevel, scale);
+    const std::vector<GroupRenderNode> groups = collectVisibleGroups(doc, mipLevel, scale, excludeLayerId);
     if (groups.empty()) {
         return out;
     }

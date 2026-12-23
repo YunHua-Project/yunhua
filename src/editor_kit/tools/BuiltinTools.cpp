@@ -1,9 +1,11 @@
 #include "editor_kit/tools/BuiltinTools.h"
 
+#include "editor_kit/tools/AiMattingTool.h"
 #include "editor_kit/tools/AiRestoreTool.h"
 #include "editor_kit/tools/AutoColorTool.h"
 #include "editor_kit/tools/CloneStampTool.h"
 #include "editor_kit/tools/CropTool.h"
+#include "editor_kit/tools/HdRestoreTool.h"
 #include "editor_kit/tools/LassoTool.h"
 #include "editor_kit/tools/MoveTool.h"
 #include "editor_kit/tools/SpotHealingTool.h"
@@ -39,6 +41,8 @@ void registerDefaultEditorTools(ToolManager& manager)
     manager.registerTool(std::make_unique<CloneStampTool>());
     manager.registerTool(std::make_unique<SpotHealingTool>());
     manager.registerTool(std::make_unique<AiRestoreTool>());
+    manager.registerTool(std::make_unique<AiMattingTool>());
+    manager.registerTool(std::make_unique<HdRestoreTool>());
     manager.registerTool(std::make_unique<StubTool>(ToolId::LayerExtract, Qt::ArrowCursor));
     manager.registerTool(std::make_unique<AutoColorTool>());
     manager.registerTool(std::make_unique<StubTool>(ToolId::ManualColor, Qt::ArrowCursor));

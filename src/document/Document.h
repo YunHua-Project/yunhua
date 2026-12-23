@@ -6,6 +6,7 @@
 #include "algo/ColorGradingOps.h"
 #include "algo/ColorRangeOps.h"
 #include "algo/HealingOps.h"
+#include "algo/matting/AiMattingTypes.h"
 #include "algo/SelectionOps.h"
 #include "algo/TransformOps.h"
 #include "core/ColorTypes.h"
@@ -235,8 +236,9 @@ public:
     bool commitPaintStroke(PaintStrokeSession& session, const QString& label = QStringLiteral("仿制图章"));
     void cancelPaintStroke(PaintStrokeSession& session);
 
-    // 零撤销栈污染的临时图层可见性预览（用于 AI 修复「按住对比原图」）
+    // 零撤销栈污染的临时图层可见性 / 不透明度预览（用于「按住对比原图」与高清强度拖拽）
     bool previewNodeVisible(const QUuid& nodeId, bool visible);
+    bool previewNodeOpacity(const QUuid& nodeId, float opacity);
 
     // === Photoshop 污点修复画笔 (J) ROI 局部原子修复接口（支持对所有图层取样与单步撤销） ===
     bool applySpotHealingMask(
@@ -258,13 +260,30 @@ public:
         float opacity01,
         int featherRadiusPx,
         bool seamlessColorMatch,
-        const QString& newLayerName = QStringLiteral("AI 自动修复"));
+        const QString& newLayerName = QStringLiteral("自动修复"));
 
     // 批量提交后台线程已完成配准与融合的一个或多个 AI 修复补丁（多连通域分块合并入单层、单步撤销）
     bool applyPrecomputedAiPatches(
         const std::vector<PrecomputedAiPatch>& patches,
         bool outputToNewLayer,
-        const QString& newLayerName = QStringLiteral("AI 自动修复"),
+        const QString& newLayerName = QStringLiteral("自动修复"),
+        QUuid* outCreatedLayerId = nullptr);
+
+    // === 智能抠图结果原子落盘接口（支持新建透明图层 / 转为选区 / 剪切到新层 / 删除背景，全部单步撤销） ===
+    bool applyMattingResult(
+        algo::MattingOutputMode mode,
+        std::shared_ptr<core::PaintDevice> alphaMaskDevice,
+        const QRect& tightBoundsCanvas,
+        std::shared_ptr<core::PaintDevice> foregroundRgbaDevice,
+        const QString& newLayerName = QStringLiteral("智能抠图"),
+        QUuid* outCreatedLayerId = nullptr);
+
+    // === 高清修复原子落盘接口（支持原画布无损新增顶层图层，或低清图同步超分放大画布 + 单步撤销） ===
+    bool applyHdRestoreResult(
+        const QSize& targetCanvasSize,
+        std::shared_ptr<core::PaintDevice> hdDevice,
+        float opacity01,
+        const QString& newLayerName = QStringLiteral("高清修复"),
         QUuid* outCreatedLayerId = nullptr);
 
     // === 24 色卡自动校色：非破坏性实时 3D LUT 预览、文档级检测/拟合与原子烘焙入栈 ===
@@ -394,6 +413,7 @@ private:
     friend class MoveLayerBetweenGroupsCommand;
     friend class MergeLayerDownCommand;
     friend class MergeGroupCommand;
+    friend class HdUpscaleCanvasCommand;
 
     void notifyStructureChanged(bool affectsVisuals);
     void notifyCanvasGeometryChanged();

@@ -32,12 +32,14 @@ class Document;
 
 namespace yh::editor {
 
+class AiMattingTool;
 class AiRestoreTool;
 class AutoColorTool;
 class CloneStampTool;
 class ColorCardSwatchGridWidget;
 class CropTool;
 class CurveEditorWidget;
+class HdRestoreTool;
 class HueRangeSliderWidget;
 class LassoTool;
 class MoveTool;
@@ -59,11 +61,22 @@ public:
     void setCloneStampTool(CloneStampTool* cloneTool);
     void setSpotHealingTool(SpotHealingTool* healingTool);
     void setAiRestoreTool(AiRestoreTool* aiTool);
+    void setAiMattingTool(AiMattingTool* mattingTool);
+    void setHdRestoreTool(HdRestoreTool* hdTool);
     void setAutoColorTool(AutoColorTool* autoColorTool);
 
     void setAiConfigSummary(const QString& promptModelName, const QString& restoreModelName, bool hasApiKey);
     void setAiBusyState(bool busy, int progressPercent = 0, const QString& statusText = {});
     void setAiStatusMessage(const QString& message, bool isError = false);
+
+    // 高清修复面板状态同步接口
+    void setHdBusyState(bool busy, int progressPercent = 0, const QString& statusText = {});
+    void setHdStatusMessage(const QString& message, bool isError = false);
+
+    // AI 智能抠图面板状态同步接口
+    void setAiMattingModelStatus(bool ready, const QString& detailText = {});
+    void setAiMattingBusyState(bool busy, int progressPercent = 0, const QString& statusText = {});
+    void setAiMattingStatusMessage(const QString& message, bool isError = false);
 
     // 24 色卡自动校色面板状态同步接口
     void setAutoColorOptions(const algo::AutoColorCalibrationOptions& options);
@@ -105,6 +118,20 @@ signals:
     void aiRestoreCancelRequested();
     void aiCompareOriginalChanged(bool active);
     void aiSettingsRequested();
+
+    // AI 智能抠图面板交互信号
+    void aiMattingApplyRequested();
+    void aiMattingCancelRequested();
+    void aiMattingResetRequested();
+    void aiMattingUndoPromptRequested();
+    void aiMattingCompareOriginalChanged(bool active);
+
+    // 高清修复面板交互信号
+    void hdAnalyzePromptRequested();
+    void hdRestoreTriggered();
+    void hdRestoreCancelRequested();
+    void hdCompareOriginalChanged(bool active);
+    void hdStrengthChanged(int percent, bool commit);
     void autoColorOptionsChanged(const yh::algo::AutoColorCalibrationOptions& options);
     void autoColorReferenceImageRequested();
     void autoColorPreviewToggled(bool enabled);
@@ -138,6 +165,8 @@ private:
     QWidget* createCloneStampPage();
     QWidget* createSpotHealingPage();
     QWidget* createAiRestorePage();
+    QWidget* createAiMattingPage();
+    QWidget* createHdRestorePage();
     QWidget* createLayerExtractPage();
     QWidget* createAutoColorPage();
     QWidget* createManualColorPage();
@@ -150,6 +179,8 @@ private:
     void syncCloneStampFieldsFromTool();
     void syncSpotHealingFieldsFromTool();
     void syncAiRestoreFieldsFromTool();
+    void syncAiMattingFieldsFromTool();
+    void syncHdRestoreFieldsFromTool();
     void syncAutoColorButtons();
     void refreshAutoColorPatchEditor();
     void emitAutoColorPatchSliderEdit(bool commit);
@@ -171,6 +202,8 @@ private:
     CloneStampTool* m_cloneStampTool = nullptr;
     SpotHealingTool* m_spotHealingTool = nullptr;
     AiRestoreTool* m_aiRestoreTool = nullptr;
+    AiMattingTool* m_aiMattingTool = nullptr;
+    HdRestoreTool* m_hdRestoreTool = nullptr;
     AutoColorTool* m_autoColorTool = nullptr;
 
     QLabel* m_headerLabel = nullptr;
@@ -268,6 +301,60 @@ private:
     QLabel* m_aiStatusLabel = nullptr;
     bool m_syncingAi = false;
     bool m_aiBusy = false;
+
+    // AI 智能抠图属性控件
+    QLabel* m_mattingModelStatusLabel = nullptr;
+    QPushButton* m_mattingPromptModeBtn = nullptr;
+    QPushButton* m_mattingKeepBrushBtn = nullptr;
+    QPushButton* m_mattingEraseBrushBtn = nullptr;
+    QWidget* m_mattingBrushWidget = nullptr;
+    QSlider* m_mattingBrushSizeSlider = nullptr;
+    QLabel* m_mattingBrushSizeValueLabel = nullptr;
+    QPushButton* m_mattingClearBrushBtn = nullptr;
+    QPushButton* m_mattingUndoPromptBtn = nullptr;
+    QPushButton* m_mattingResetBtn = nullptr;
+    QPushButton* m_mattingCompareBtn = nullptr;
+    QComboBox* m_mattingPreviewModeCombo = nullptr;
+    QComboBox* m_mattingVariantCombo = nullptr;
+    QSlider* m_mattingEdgeRefineSlider = nullptr;
+    QLabel* m_mattingEdgeRefineValueLabel = nullptr;
+    QSlider* m_mattingExpandSlider = nullptr;
+    QLabel* m_mattingExpandValueLabel = nullptr;
+    QSlider* m_mattingFeatherSlider = nullptr;
+    QLabel* m_mattingFeatherValueLabel = nullptr;
+    QCheckBox* m_mattingDecontaminateCheck = nullptr;
+    QComboBox* m_mattingOutputModeCombo = nullptr;
+    QPushButton* m_mattingApplyBtn = nullptr;
+    QPushButton* m_mattingCancelBtn = nullptr;
+    QProgressBar* m_mattingProgressBar = nullptr;
+    QLabel* m_mattingStatusLabel = nullptr;
+    bool m_syncingMatting = false;
+    bool m_mattingBusy = false;
+
+    // 高清修复属性控件
+    QLabel* m_hdModelStatusLabel = nullptr;
+    QComboBox* m_hdModeCombo = nullptr;
+    QComboBox* m_hdScopeCombo = nullptr;
+    QComboBox* m_hdResolutionCombo = nullptr;
+    QCheckBox* m_hdUpscaleCanvasCheck = nullptr;
+    QCheckBox* m_hdUseVlCheck = nullptr;
+    QPushButton* m_hdAnalyzePromptBtn = nullptr;
+    QPlainTextEdit* m_hdPromptEdit = nullptr;
+    QCheckBox* m_hdPreserveToneCheck = nullptr;
+    QSlider* m_hdStrengthSlider = nullptr;
+    QLabel* m_hdStrengthValueLabel = nullptr;
+    QPushButton* m_hdRunBtn = nullptr;
+    QPushButton* m_hdCancelBtn = nullptr;
+    QProgressBar* m_hdProgressBar = nullptr;
+    QLabel* m_hdStatusLabel = nullptr;
+    QPushButton* m_hdCurtainBtn = nullptr;
+    QPushButton* m_hdCompareBtn = nullptr;
+    QPushButton* m_hdEraseResultBtn = nullptr;
+    QWidget* m_hdBrushWidget = nullptr;
+    QSlider* m_hdBrushSizeSlider = nullptr;
+    QLabel* m_hdBrushSizeValueLabel = nullptr;
+    bool m_syncingHd = false;
+    bool m_hdBusy = false;
 
     // 24 色卡自动校色属性控件
     QComboBox* m_autoStandardCombo = nullptr;

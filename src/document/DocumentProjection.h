@@ -45,19 +45,21 @@ public:
 
     bool hasVisibleContent(const Document& doc) const noexcept;
 
-    // 合成当前视口可见画布区域（自动按 displayScale 选取各层 COW Mipmap 金字塔层级）
+    // 合成当前视口可见画布区域（自动按 displayScale 选取各层 COW Mipmap 金字塔层级；可选排除指定图层供卷帘对比）
     CompositeBuffer compositeViewportRegion(
         const Document& doc,
         double displayScale,
-        const QRect& visibleCanvasRect) const;
+        const QRect& visibleCanvasRect,
+        const QUuid& excludeLayerId = QUuid()) const;
 
-    // 按指定金字塔层级合成任意矩形区域（供单元测试、校色采样与导出使用）
+    // 按指定金字塔层级合成任意矩形区域（供单元测试、校色采样、卷帘对比与导出使用）
     CompositeBuffer compositeLevelRegion(
         const Document& doc,
         std::size_t mipLevel,
         const QRect& levelRect,
         bool applyPostEffects = true,
-        bool exactColorGrading = false) const;
+        bool exactColorGrading = false,
+        const QUuid& excludeLayerId = QUuid()) const;
 
     // 按 Photoshop 取样范围（当前图层 / 当前和下方图层 / 所有图层）合成局部像素块（支持画布外透明填充）
     CompositeBuffer compositeSampleRegion(

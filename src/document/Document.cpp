@@ -1240,6 +1240,114 @@ private:
     QUuid m_prevLayerId;
 };
 
+class HdUpscaleCanvasCommand final : public ICommand {
+public:
+    struct ScaledLayerSnapshot {
+        std::shared_ptr<RasterLayer> layer;
+        std::shared_ptr<core::TiledPyramid> oldPyramid;
+        QPoint oldOffset;
+        std::shared_ptr<core::TiledPyramid> newPyramid;
+        QPoint newOffset;
+    };
+
+    struct ScaledGroupSnapshot {
+        std::shared_ptr<GroupLayer> group;
+        QPoint oldOffset;
+        QPoint newOffset;
+    };
+
+    HdUpscaleCanvasCommand(
+        Document* doc,
+        QSize oldCanvasSize,
+        QSize newCanvasSize,
+        QUuid targetGroupId,
+        std::shared_ptr<RasterLayer> hdLayer,
+        std::vector<ScaledLayerSnapshot> scaledLayers,
+        std::vector<ScaledGroupSnapshot> scaledGroups,
+        std::shared_ptr<core::PaintDevice> oldSelectionMask,
+        QRect oldSelectionBounds,
+        QString label)
+        : m_doc(doc)
+        , m_oldCanvasSize(oldCanvasSize)
+        , m_newCanvasSize(newCanvasSize)
+        , m_targetGroupId(targetGroupId)
+        , m_hdLayer(std::move(hdLayer))
+        , m_scaledLayers(std::move(scaledLayers))
+        , m_scaledGroups(std::move(scaledGroups))
+        , m_oldSelectionMask(std::move(oldSelectionMask))
+        , m_oldSelectionBounds(oldSelectionBounds)
+        , m_label(std::move(label))
+    {
+    }
+
+    QString text() const override { return m_label; }
+
+    void redo() override
+    {
+        m_prevGroupId = m_doc->m_activeGroupId;
+        m_prevLayerId = m_doc->m_activeLayerId;
+
+        m_doc->m_canvasSize = m_newCanvasSize;
+        for (const auto& gs : m_scaledGroups) {
+            if (gs.group) {
+                gs.group->setOffset(gs.newOffset);
+            }
+        }
+        for (const auto& ls : m_scaledLayers) {
+            if (ls.layer && ls.newPyramid) {
+                ls.layer->replacePyramid(ls.newPyramid);
+                ls.layer->setOffset(ls.newOffset);
+            }
+        }
+        if (auto group = m_doc->findGroup(m_targetGroupId)) {
+            group->addChild(m_hdLayer);
+            m_doc->m_activeGroupId = m_targetGroupId;
+            m_doc->m_activeLayerId = m_hdLayer->id();
+        }
+        m_doc->m_selection.replaceMask(
+            std::make_shared<core::PaintDevice>(core::PixelFormat::Alpha8),
+            QRect());
+        m_doc->notifyCanvasGeometryChanged();
+    }
+
+    void undo() override
+    {
+        if (auto group = m_doc->findGroup(m_targetGroupId)) {
+            group->removeChild(m_hdLayer->id());
+        }
+        m_doc->m_canvasSize = m_oldCanvasSize;
+        for (const auto& gs : m_scaledGroups) {
+            if (gs.group) {
+                gs.group->setOffset(gs.oldOffset);
+            }
+        }
+        for (const auto& ls : m_scaledLayers) {
+            if (ls.layer && ls.oldPyramid) {
+                ls.layer->replacePyramid(ls.oldPyramid);
+                ls.layer->setOffset(ls.oldOffset);
+            }
+        }
+        m_doc->m_activeGroupId = m_prevGroupId;
+        m_doc->m_activeLayerId = m_prevLayerId;
+        m_doc->m_selection.replaceMask(m_oldSelectionMask, m_oldSelectionBounds);
+        m_doc->notifyCanvasGeometryChanged();
+    }
+
+private:
+    Document* m_doc;
+    QSize m_oldCanvasSize;
+    QSize m_newCanvasSize;
+    QUuid m_targetGroupId;
+    std::shared_ptr<RasterLayer> m_hdLayer;
+    std::vector<ScaledLayerSnapshot> m_scaledLayers;
+    std::vector<ScaledGroupSnapshot> m_scaledGroups;
+    std::shared_ptr<core::PaintDevice> m_oldSelectionMask;
+    QRect m_oldSelectionBounds;
+    QString m_label;
+    QUuid m_prevGroupId;
+    QUuid m_prevLayerId;
+};
+
 // ==================== Document 主实现 ====================
 
 Document::Document(QSize canvasSize, QObject* parent)
@@ -1864,6 +1972,19 @@ bool Document::previewNodeVisible(const QUuid& nodeId, bool visible)
     return true;
 }
 
+bool Document::previewNodeOpacity(const QUuid& nodeId, float opacity)
+{
+    auto node = findNode(nodeId);
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    if (!node || std::fabs(node->opacity() - clamped) < 1e-4f) {
+        return false;
+    }
+    node->setOpacity(clamped);
+    ++m_visualRevision;
+    emit dirtyRectChanged(QRect(QPoint(0, 0), m_canvasSize));
+    return true;
+}
+
 bool Document::applyCloneDab(
     PaintStrokeSession& session,
     const QPointF& dstCenterCanvas,
@@ -2220,7 +2341,7 @@ bool Document::applyAiRestoredPatch(
         auto device = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
         device->writeRect(dirtyCanvas, subSrc, roiStride);
         const QString finalName = newLayerName.trimmed().isEmpty()
-            ? QStringLiteral("AI 自动修复")
+            ? QStringLiteral("自动修复")
             : newLayerName.trimmed();
         auto layer = std::make_shared<RasterLayer>(finalName, std::move(device), m_canvasSize);
         layer->setOffset(-group->offset());
@@ -2228,7 +2349,7 @@ bool Document::applyAiRestoredPatch(
         // 新建修复层始终插入到活动组最顶层，确保不被上方已有图层遮挡
         const std::size_t insertPos = group->children().size();
         m_history.push(std::make_unique<AddLayerCommand>(
-            this, group->id(), insertPos, std::move(layer), QStringLiteral("AI 自动修复 (新图层)")));
+            this, group->id(), insertPos, std::move(layer), QStringLiteral("自动修复 (新图层)")));
         return true;
     }
 
@@ -2249,7 +2370,7 @@ bool Document::applyAiRestoredPatch(
         std::move(oldPyramid),
         std::move(newPyramid),
         dirtyCanvas,
-        QStringLiteral("AI 自动修复")));
+        QStringLiteral("自动修复")));
     return true;
 }
 
@@ -2325,7 +2446,7 @@ bool Document::applyPrecomputedAiPatches(
         }
 
         const QString finalName = newLayerName.trimmed().isEmpty()
-            ? QStringLiteral("AI 自动修复")
+            ? QStringLiteral("自动修复")
             : newLayerName.trimmed();
         auto layer = std::make_shared<RasterLayer>(finalName, std::move(device), m_canvasSize);
         layer->setOffset(-group->offset());
@@ -2333,7 +2454,7 @@ bool Document::applyPrecomputedAiPatches(
 
         const std::size_t insertPos = group->children().size();
         m_history.push(std::make_unique<AddLayerCommand>(
-            this, group->id(), insertPos, std::move(layer), QStringLiteral("AI 自动修复 (新图层)")));
+            this, group->id(), insertPos, std::move(layer), QStringLiteral("自动修复 (新图层)")));
         if (outCreatedLayerId) {
             *outCreatedLayerId = createdId;
         }
@@ -2373,7 +2494,382 @@ bool Document::applyPrecomputedAiPatches(
         std::move(oldPyramid),
         std::move(newPyramid),
         unitedDirtyCanvas,
-        QStringLiteral("AI 自动修复")));
+        QStringLiteral("自动修复")));
+    return true;
+}
+
+bool Document::applyMattingResult(
+    algo::MattingOutputMode mode,
+    std::shared_ptr<core::PaintDevice> alphaMaskDevice,
+    const QRect& tightBoundsCanvas,
+    std::shared_ptr<core::PaintDevice> foregroundRgbaDevice,
+    const QString& newLayerName,
+    QUuid* outCreatedLayerId)
+{
+    if (outCreatedLayerId) {
+        *outCreatedLayerId = QUuid();
+    }
+    const QRect canvasRect(QPoint(0, 0), m_canvasSize);
+    const QRect clampedBounds = tightBoundsCanvas.intersected(canvasRect);
+    if (!alphaMaskDevice || clampedBounds.isEmpty()) {
+        return false;
+    }
+
+    const QString finalName = newLayerName.trimmed().isEmpty()
+        ? QStringLiteral("智能抠图")
+        : newLayerName.trimmed();
+
+    if (mode == algo::MattingOutputMode::Selection) {
+        auto oldMask = std::const_pointer_cast<core::PaintDevice>(m_selection.alphaDevice());
+        const QRect oldBounds = m_selection.bounds();
+        m_history.push(std::make_unique<ChangeSelectionCommand>(
+            this,
+            std::move(oldMask),
+            oldBounds,
+            std::move(alphaMaskDevice),
+            clampedBounds,
+            QStringLiteral("智能抠图 (转为选区)")));
+        return true;
+    }
+
+    auto group = activeGroup();
+    if (!group) {
+        if (mode != algo::MattingOutputMode::NewLayer) {
+            return false;
+        }
+        addGroup();
+        group = activeGroup();
+        if (!group) {
+            return false;
+        }
+    }
+
+    if (mode == algo::MattingOutputMode::NewLayer) {
+        if (!foregroundRgbaDevice || foregroundRgbaDevice->allocatedTileCount() == 0) {
+            return false;
+        }
+        auto layer = std::make_shared<RasterLayer>(finalName, std::move(foregroundRgbaDevice), m_canvasSize);
+        layer->setOffset(-group->offset());
+        const QUuid createdId = layer->id();
+        const std::size_t insertPos = group->children().size();
+        m_history.push(std::make_unique<AddLayerCommand>(
+            this, group->id(), insertPos, std::move(layer), QStringLiteral("智能抠图 (新图层)")));
+        if (outCreatedLayerId) {
+            *outCreatedLayerId = createdId;
+        }
+        return true;
+    }
+
+    if (!canPaintOnActiveLayer()) {
+        return false;
+    }
+    auto activeRaster = std::static_pointer_cast<RasterLayer>(activeLayer());
+    if (!activeRaster || !activeRaster->hasVisualContent()) {
+        return false;
+    }
+    const QPoint totalOff = group->offset() + activeRaster->offset();
+
+    if (mode == algo::MattingOutputMode::CutToNewLayer) {
+        if (!foregroundRgbaDevice || foregroundRgbaDevice->allocatedTileCount() == 0) {
+            return false;
+        }
+        auto oldSourcePyramid = activeRaster->pyramid();
+        auto newSourcePyramid = oldSourcePyramid->cloneShallow();
+        auto srcDstDev = newSourcePyramid->baseDeviceForWrite();
+
+        constexpr int kBandH = core::kTileSize;
+        const int bandW = clampedBounds.width();
+        std::vector<std::uint8_t> srcBand(static_cast<std::size_t>(bandW) * kBandH * 4U);
+        std::vector<std::uint8_t> maskBand(static_cast<std::size_t>(bandW) * kBandH);
+
+        for (int cy = clampedBounds.top(); cy <= clampedBounds.bottom(); cy += kBandH) {
+            const int h = std::min(kBandH, clampedBounds.bottom() - cy + 1);
+            const QRect cBand(clampedBounds.left(), cy, bandW, h);
+            const QRect lBand = cBand.translated(-totalOff);
+
+            srcDstDev->readRect(lBand, srcBand.data(), bandW * 4);
+            alphaMaskDevice->readRect(cBand, maskBand.data(), bandW);
+
+            bool bandModified = false;
+            for (int row = 0; row < h; ++row) {
+                std::uint8_t* sRow = srcBand.data() + static_cast<std::size_t>(row) * bandW * 4U;
+                const std::uint8_t* mRow = maskBand.data() + static_cast<std::size_t>(row) * bandW;
+                for (int x = 0; x < bandW; ++x) {
+                    const std::uint8_t ma = mRow[x];
+                    const std::uint8_t sa = sRow[x * 4 + 3];
+                    if (ma == 0 || sa == 0) {
+                        continue;
+                    }
+                    if (ma == 255) {
+                        sRow[x * 4 + 0] = 0;
+                        sRow[x * 4 + 1] = 0;
+                        sRow[x * 4 + 2] = 0;
+                        sRow[x * 4 + 3] = 0;
+                    } else {
+                        const std::uint32_t keep = 255U - ma;
+                        sRow[x * 4 + 0] = static_cast<std::uint8_t>((sRow[x * 4 + 0] * keep + 127U) / 255U);
+                        sRow[x * 4 + 1] = static_cast<std::uint8_t>((sRow[x * 4 + 1] * keep + 127U) / 255U);
+                        sRow[x * 4 + 2] = static_cast<std::uint8_t>((sRow[x * 4 + 2] * keep + 127U) / 255U);
+                        sRow[x * 4 + 3] = static_cast<std::uint8_t>((sa * keep + 127U) / 255U);
+                    }
+                    bandModified = true;
+                }
+            }
+            if (bandModified) {
+                srcDstDev->writeRect(lBand, srcBand.data(), bandW * 4);
+            }
+        }
+
+        const QSize pyrSize = newSourcePyramid->baseSize().isValid() ? newSourcePyramid->baseSize() : m_canvasSize;
+        const QRect dirtyLayer = clampedBounds.translated(-totalOff).intersected(QRect(QPoint(0, 0), pyrSize));
+        if (!dirtyLayer.isEmpty()) {
+            newSourcePyramid->updateDirtyRect(pyrSize, dirtyLayer);
+        }
+
+        auto cutLayer = std::make_shared<RasterLayer>(finalName, std::move(foregroundRgbaDevice), m_canvasSize);
+        cutLayer->setOffset(-group->offset());
+        const QUuid createdId = cutLayer->id();
+        const std::size_t insertPos = group->children().size();
+
+        auto oldMask = std::const_pointer_cast<core::PaintDevice>(m_selection.alphaDevice());
+        const QRect oldBounds = m_selection.bounds();
+        m_history.push(std::make_unique<LayerViaSelectionCommand>(
+            this,
+            group->id(),
+            insertPos,
+            std::move(activeRaster),
+            std::move(oldSourcePyramid),
+            std::move(newSourcePyramid),
+            std::move(cutLayer),
+            std::move(oldMask),
+            oldBounds,
+            QStringLiteral("智能抠图 (剪切到新层)")));
+        if (outCreatedLayerId) {
+            *outCreatedLayerId = createdId;
+        }
+        return true;
+    }
+
+    // MattingOutputMode::EraseBackground：仅保留当前活动图层位于蒙版内的前景像素（1GB 大图按块处理无全图分配）
+    auto oldPyramid = activeRaster->pyramid();
+    auto oldBase = oldPyramid->baseDeviceForRead();
+    if (!oldBase || oldBase->allocatedTileCount() == 0) {
+        return false;
+    }
+
+    auto newBase = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+    const QRect layerMaskRect = clampedBounds.translated(-totalOff);
+    constexpr int kBandH = core::kTileSize;
+    const int bandW = clampedBounds.width();
+    std::vector<std::uint8_t> srcBand(static_cast<std::size_t>(bandW) * kBandH * 4U);
+    std::vector<std::uint8_t> maskBand(static_cast<std::size_t>(bandW) * kBandH);
+    bool anyKept = false;
+
+    for (int cy = clampedBounds.top(); cy <= clampedBounds.bottom(); cy += kBandH) {
+        const int h = std::min(kBandH, clampedBounds.bottom() - cy + 1);
+        const QRect cBand(clampedBounds.left(), cy, bandW, h);
+        const QRect lBand = cBand.translated(-totalOff);
+
+        oldBase->readRect(lBand, srcBand.data(), bandW * 4);
+        alphaMaskDevice->readRect(cBand, maskBand.data(), bandW);
+
+        bool bandHasPixels = false;
+        for (int row = 0; row < h; ++row) {
+            std::uint8_t* sRow = srcBand.data() + static_cast<std::size_t>(row) * bandW * 4U;
+            const std::uint8_t* mRow = maskBand.data() + static_cast<std::size_t>(row) * bandW;
+            for (int x = 0; x < bandW; ++x) {
+                const std::uint8_t ma = mRow[x];
+                const std::uint8_t sa = sRow[x * 4 + 3];
+                if (ma == 0 || sa == 0) {
+                    sRow[x * 4 + 0] = 0;
+                    sRow[x * 4 + 1] = 0;
+                    sRow[x * 4 + 2] = 0;
+                    sRow[x * 4 + 3] = 0;
+                    continue;
+                }
+                if (ma < 255) {
+                    const int newA = (static_cast<int>(sa) * static_cast<int>(ma) + 127) / 255;
+                    const float ratio = (sa > 0) ? (static_cast<float>(newA) / static_cast<float>(sa)) : 0.0f;
+                    sRow[x * 4 + 0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(sRow[x * 4 + 0] * ratio)), 0, newA));
+                    sRow[x * 4 + 1] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(sRow[x * 4 + 1] * ratio)), 0, newA));
+                    sRow[x * 4 + 2] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(sRow[x * 4 + 2] * ratio)), 0, newA));
+                    sRow[x * 4 + 3] = static_cast<std::uint8_t>(newA);
+                }
+                if (sRow[x * 4 + 3] > 0) {
+                    bandHasPixels = true;
+                }
+            }
+        }
+        if (bandHasPixels) {
+            newBase->writeRect(lBand, srcBand.data(), bandW * 4);
+            anyKept = true;
+        }
+    }
+
+    if (!anyKept && layerMaskRect.isEmpty()) {
+        return false;
+    }
+
+    const QSize pyrSize = oldPyramid->baseSize().isValid() ? oldPyramid->baseSize() : m_canvasSize;
+    auto newPyramid = std::make_shared<core::TiledPyramid>(std::move(newBase));
+    newPyramid->rebuildAll(pyrSize);
+    m_history.push(std::make_unique<PaintStrokeCommand>(
+        this,
+        std::move(activeRaster),
+        std::move(oldPyramid),
+        std::move(newPyramid),
+        canvasRect,
+        QStringLiteral("智能抠图 (删除背景)")));
+    return true;
+}
+
+bool Document::applyHdRestoreResult(
+    const QSize& targetCanvasSize,
+    std::shared_ptr<core::PaintDevice> hdDevice,
+    float opacity01,
+    const QString& newLayerName,
+    QUuid* outCreatedLayerId)
+{
+    if (outCreatedLayerId) {
+        *outCreatedLayerId = QUuid();
+    }
+    if (!hdDevice || hdDevice->allocatedTileCount() == 0
+        || !targetCanvasSize.isValid() || targetCanvasSize.isEmpty()) {
+        return false;
+    }
+
+    auto group = activeGroup();
+    if (!group) {
+        addGroup();
+        group = activeGroup();
+        if (!group) {
+            return false;
+        }
+    }
+
+    const QString finalName = newLayerName.trimmed().isEmpty()
+        ? QStringLiteral("高清修复")
+        : newLayerName.trimmed();
+    const float clampedOpacity = std::clamp(opacity01, 0.01f, 1.0f);
+
+    // 1. 不改变画布尺寸（原尺寸精修 / 仅当前视口 / 已超 3K）：直接顶层无损新建高清修复图层
+    if (targetCanvasSize == m_canvasSize) {
+        auto layer = std::make_shared<RasterLayer>(finalName, std::move(hdDevice), m_canvasSize);
+        layer->setOffset(-group->offset());
+        layer->setOpacity(clampedOpacity);
+        const QUuid createdId = layer->id();
+        const std::size_t insertPos = group->children().size();
+        m_history.push(std::make_unique<AddLayerCommand>(
+            this, group->id(), insertPos, std::move(layer), QStringLiteral("高清修复 (新图层)")));
+        if (outCreatedLayerId) {
+            *outCreatedLayerId = createdId;
+        }
+        return true;
+    }
+
+    // 2. 低清图同步超分放大画布（2K / 3K 真超清）：
+    //    将原有图层平滑 Lanczos4 同步升采样垫底，顶层落入真 2K/3K 高清修复层，单步 Ctrl+Z 可完整还原旧尺寸与旧图层
+    const double sx = static_cast<double>(targetCanvasSize.width()) / static_cast<double>(std::max(1, m_canvasSize.width()));
+    const double sy = static_cast<double>(targetCanvasSize.height()) / static_cast<double>(std::max(1, m_canvasSize.height()));
+
+    std::vector<HdUpscaleCanvasCommand::ScaledGroupSnapshot> scaledGroups;
+    std::vector<HdUpscaleCanvasCommand::ScaledLayerSnapshot> scaledLayers;
+
+    const QRect oldCanvasRect(QPoint(0, 0), m_canvasSize);
+    for (const auto& g : m_groups) {
+        if (!g) {
+            continue;
+        }
+        const QPoint oldGroupOff = g->offset();
+        const QPoint newGroupOff(
+            static_cast<int>(std::lround(oldGroupOff.x() * sx)),
+            static_cast<int>(std::lround(oldGroupOff.y() * sy)));
+        if (newGroupOff != oldGroupOff) {
+            scaledGroups.push_back(HdUpscaleCanvasCommand::ScaledGroupSnapshot{g, oldGroupOff, newGroupOff});
+        }
+
+        for (const auto& child : g->children()) {
+            if (!child || child->type() != LayerType::Raster) {
+                continue;
+            }
+            auto raster = std::static_pointer_cast<RasterLayer>(child);
+            const QPoint oldLayerOff = raster->offset();
+            const QPoint newLayerOff(
+                static_cast<int>(std::lround(oldLayerOff.x() * sx)),
+                static_cast<int>(std::lround(oldLayerOff.y() * sy)));
+
+            if (!raster->hasVisualContent()) {
+                if (newLayerOff != oldLayerOff) {
+                    scaledLayers.push_back(HdUpscaleCanvasCommand::ScaledLayerSnapshot{
+                        raster, raster->pyramid(), oldLayerOff, raster->pyramid(), newLayerOff});
+                }
+                continue;
+            }
+
+            const QRect srcBounds = raster->paintDeviceForRead()->exactBounds();
+            if (srcBounds.isEmpty()) {
+                continue;
+            }
+            // 读取旧画布坐标系下的可见内容，使用 OpenCV Lanczos4 升采样至新画布
+            const QPoint oldTotalOff = oldGroupOff + oldLayerOff;
+            const QRect clampedCanvas = srcBounds.translated(oldTotalOff).intersected(oldCanvasRect);
+            if (clampedCanvas.isEmpty()) {
+                continue;
+            }
+            const int srcW = clampedCanvas.width();
+            const int srcH = clampedCanvas.height();
+            std::vector<std::uint8_t> srcBuf(static_cast<std::size_t>(srcW) * static_cast<std::size_t>(srcH) * 4U, 0);
+            raster->paintDeviceForRead()->readRect(clampedCanvas.translated(-oldTotalOff), srcBuf.data(), srcW * 4);
+
+            const int dstLeft = static_cast<int>(std::floor(clampedCanvas.left() * sx));
+            const int dstTop = static_cast<int>(std::floor(clampedCanvas.top() * sy));
+            const int dstRight = std::min(targetCanvasSize.width(), static_cast<int>(std::ceil((clampedCanvas.right() + 1) * sx)));
+            const int dstBottom = std::min(targetCanvasSize.height(), static_cast<int>(std::ceil((clampedCanvas.bottom() + 1) * sy)));
+            const int dstW = std::max(1, dstRight - dstLeft);
+            const int dstH = std::max(1, dstBottom - dstTop);
+
+            std::vector<std::uint8_t> dstBuf(static_cast<std::size_t>(dstW) * static_cast<std::size_t>(dstH) * 4U, 0);
+            algo::resizeRgba8Premul(srcBuf.data(), srcW, srcH, srcW * 4, dstW, dstH, dstBuf.data(), dstW * 4);
+
+            auto newBase = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+            newBase->writeRect(QRect(dstLeft, dstTop, dstW, dstH), dstBuf.data(), dstW * 4);
+            auto newPyr = std::make_shared<core::TiledPyramid>(std::move(newBase));
+            newPyr->rebuildAll(targetCanvasSize);
+
+            scaledLayers.push_back(HdUpscaleCanvasCommand::ScaledLayerSnapshot{
+                raster,
+                raster->pyramid(),
+                oldLayerOff,
+                std::move(newPyr),
+                -newGroupOff});
+        }
+    }
+
+    const QPoint targetGroupNewOff(
+        static_cast<int>(std::lround(group->offset().x() * sx)),
+        static_cast<int>(std::lround(group->offset().y() * sy)));
+
+    auto hdLayer = std::make_shared<RasterLayer>(finalName, std::move(hdDevice), targetCanvasSize);
+    hdLayer->setOffset(-targetGroupNewOff);
+    hdLayer->setOpacity(clampedOpacity);
+    const QUuid createdId = hdLayer->id();
+
+    auto oldMask = std::const_pointer_cast<core::PaintDevice>(m_selection.alphaDevice());
+    const QRect oldBounds = m_selection.bounds();
+    m_history.push(std::make_unique<HdUpscaleCanvasCommand>(
+        this,
+        m_canvasSize,
+        targetCanvasSize,
+        group->id(),
+        std::move(hdLayer),
+        std::move(scaledLayers),
+        std::move(scaledGroups),
+        std::move(oldMask),
+        oldBounds,
+        QStringLiteral("高清修复 (超分 %1×%2)").arg(targetCanvasSize.width()).arg(targetCanvasSize.height())));
+    if (outCreatedLayerId) {
+        *outCreatedLayerId = createdId;
+    }
     return true;
 }
 

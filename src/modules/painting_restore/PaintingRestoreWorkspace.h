@@ -4,6 +4,7 @@
 #include "algo/AutoColorOps.h"
 #include "algo/ColorGradingOps.h"
 #include "algo/LayerExtractionOps.h"
+#include "algo/matting/AiMattingTypes.h"
 #include "document/Document.h"
 #include "editor_kit/tools/ToolId.h"
 #include "io/ImageExportService.h"
@@ -91,6 +92,8 @@ public:
     void syncAiSettingsFromStore();
     void triggerAiRestore();
     bool isAiRestoreBusy() const { return isAiRestorePipelineBusy(); }
+    bool isAiMattingBusy() const noexcept { return m_mattingBusy; }
+    bool isHdRestoreBusy() const { return isHdRestorePipelineBusy(); }
     void applyAutoColorCalibrationResult(const algo::AutoColorCalibrationResult& result);
     bool executeLayerExtraction(const algo::LayerExtractionParams& params, QString* errorOut = nullptr);
     bool executeBatchColorExtraction(const algo::LayerExtractionParams& baseParams, QString* errorOut = nullptr);
@@ -133,6 +136,29 @@ private:
     void finishAiRestoreBatch();
     int mapClusterProgressPercent(int clusterSubPercent) const;
     QString formatClusterStatusPrefix(const QString& text) const;
+
+    // AI 智能抠图（EdgeSAM 3x 离线交互抠图 + 原分辨率精修异步管线）
+    void syncAiMattingModelStatus();
+    void resetAiMattingSession(bool clearTool = true);
+    void onAiMattingPromptsChanged();
+    void onAiMattingRefineChanged();
+    void onApplyAiMatting();
+    void onCancelAiMatting();
+
+    // 书画「高清修复」工作流（火山方舟 Seed VL 诊断 + Seedream 5.5 2K/3K 超清重建与视口精修）
+    bool isHdRestorePipelineBusy() const;
+    void onAnalyzeHdRestorePrompt();
+    void onExecuteHdRestore();
+    void onCancelHdRestore();
+    void onHdCompareOriginalChanged(bool active);
+    void onHdStrengthChanged(int percent, bool commit);
+    void syncHdResultLayerAvailability();
+    bool startHdRestoreJob(bool promptOnly);
+    void dispatchHdRestoreStage2(const QString& prompt);
+    void onHdPromptProgress(int percent, const QString& statusText);
+    void onHdPromptCompleted(const ai::AiRestorePromptResult& result);
+    void onHdRestoreProgress(int percent, const QString& statusText);
+    void onHdRestoreCompleted(const ai::AiRestoreResult& result);
 
     // 24 色卡自动校色工作流（通过参考色卡图弹窗定位并执行校色）
     void syncAutoColorUi();
@@ -196,6 +222,52 @@ private:
     QRect m_lastAutoPromptBounds;
     QUuid m_lastAiResultLayerId;
     bool m_aiCompareHidLayer = false;
+
+    // AI 智能抠图异步推理与 ROI Embedding 缓存
+    struct AiMattingSessionCache {
+        std::uint64_t sourceVisualRevision = 0;
+        QSize sourceCanvasSize;
+        std::shared_ptr<const algo::MattingEncodedRoi> encodedRoi;
+        std::vector<float> lastAiProb01;
+    };
+    AiMattingSessionCache m_mattingCache;
+    std::uint64_t m_mattingJobToken = 0;
+    std::shared_ptr<std::atomic<bool>> m_mattingCancelFlag;
+    bool m_mattingBusy = false;
+    bool m_mattingPendingPromptRerun = false;
+    bool m_mattingPendingRefineRerun = false;
+
+    // 高清修复异步作业状态
+    struct PendingHdJob {
+        bool active = false;
+        bool promptOnly = false;
+        ai::HdRestoreMode mode = ai::HdRestoreMode::FidelityEnhance;
+        ai::HdRestoreScope scope = ai::HdRestoreScope::FullImage;
+        ai::HdRestoreResolutionPreset preset = ai::HdRestoreResolutionPreset::Original;
+        bool willUpscaleCanvas = false;
+        bool preserveTone = true;
+        bool needVlPrompt = true;
+        float strength01 = 1.0f;
+        QString userPrompt;
+        QString modelName;
+        QSize origCanvasSize;
+        QSize finalCanvasSize;
+        QRect srcCanvasRect;
+        QRect finalPatchRect;
+        QSize apiImageSize;
+        QByteArray uploadImageBytes;
+        QString uploadImageMime;
+        std::vector<std::uint8_t> refTargetRgba8Premul; // finalPatchRect.size() (用于亚像素配准与低频色调锚定)
+        qint64 startMs = 0;
+    };
+    PendingHdJob m_pendingHdJob;
+    std::uint64_t m_hdJobToken = 0;
+    std::shared_ptr<std::atomic<bool>> m_hdCancelFlag;
+    bool m_hdWorkerBusy = false;
+    QUuid m_lastHdResultLayerId;
+    bool m_hdCompareHidLayer = false;
+    QString m_lastAutoHdPrompt;
+    ai::HdRestoreMode m_lastAutoHdMode = ai::HdRestoreMode::FidelityEnhance;
 
     // 24 色卡自动校色会话状态
     algo::AutoColorCalibrationOptions m_autoColorOptions;

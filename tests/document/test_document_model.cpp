@@ -1,4 +1,7 @@
+#include "algo/HdRestoreOps.h"
 #include "algo/LayerExtractionOps.h"
+#include "algo/matting/AiMattingRuntime.h"
+#include "algo/matting/AlphaMattingOps.h"
 #include "document/Document.h"
 #include "io/ProjectSerializer.h"
 
@@ -27,6 +30,8 @@ private slots:
     void spotHealingAllThreeModesSampleAllLayersAndUndo();
     void spotHealingContentAwarePreservesSharpGrainAndEdges();
     void aiRestoredPatchSeamlessFusionToNewLayerAndCurrentLayer();
+    void aiMattingEdgeSamEncodeDecodeRefineAndAllFourOutputsWithUndo();
+    void hdRestoreOpsAlignmentToneAnchorViewportFeatherAndUpscaleUndo();
     void autoColorCardDetectCalibrateRbfTweakAndBakeUndo();
     void colorGradingStackCurvesHueSatSelectiveColorAndBakeUndo();
     void largeCanvasLayerAndGroupOpsAreInstant();
@@ -1343,6 +1348,313 @@ void TestDocumentModel::aiRestoredPatchSeamlessFusionToNewLayerAndCurrentLayer()
         QVERIFY(clusters[0].x < 100 && clusters[0].width >= 80);
         QVERIFY(clusters[1].x > 750 && clusters[1].width <= 40);
     }
+}
+
+void TestDocumentModel::aiMattingEdgeSamEncodeDecodeRefineAndAllFourOutputsWithUndo()
+{
+    QString missing;
+    QVERIFY2(yh::algo::matting::isInteractiveMattingModelReady(&missing), qPrintable(missing));
+
+    // 构造 320x240 古画风格测试图：泛黄绢底 + 中央朱砂圆形纹样(含墨线边) + 右侧青绿物件
+    constexpr int w = 320;
+    constexpr int h = 240;
+    std::vector<std::uint8_t> rgba(static_cast<std::size_t>(w) * h * 4U, 255);
+    std::vector<std::uint8_t> rgb(static_cast<std::size_t>(w) * h * 3U, 0);
+    std::vector<std::uint8_t> validA(static_cast<std::size_t>(w) * h, 255);
+
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            std::uint8_t r = 226;
+            std::uint8_t g = 210;
+            std::uint8_t b = 174;
+
+            const double d1 = std::hypot(x - 140.0, y - 120.0);
+            if (d1 <= 46.0) {
+                r = 186;
+                g = 38;
+                b = 34;
+                if (d1 >= 42.0) {
+                    r = 32;
+                    g = 28;
+                    b = 26;
+                }
+            } else if (x >= 245 && x <= 295 && y >= 85 && y <= 155) {
+                r = 46;
+                g = 128;
+                b = 98;
+            }
+
+            const std::size_t i = static_cast<std::size_t>(y) * w + x;
+            rgba[i * 4 + 0] = r;
+            rgba[i * 4 + 1] = g;
+            rgba[i * 4 + 2] = b;
+            rgba[i * 4 + 3] = 255;
+            rgb[i * 3 + 0] = r;
+            rgb[i * 3 + 1] = g;
+            rgb[i * 3 + 2] = b;
+        }
+    }
+
+    // 1. 真实 EdgeSAM 3x ONNX 编码与框选+正点解码
+    yh::algo::MattingEncodedRoi encoded;
+    QString err;
+    QVERIFY2(
+        yh::algo::matting::encodeInteractiveMattingRoi(
+            rgb.data(), validA.data(), w, h, QRect(0, 0, w, h), encoded, &err),
+        qPrintable(err));
+    QVERIFY(encoded.isValid());
+
+    yh::algo::MattingPromptSet prompts;
+    prompts.boxCanvas = QRect(88, 68, 104, 104);
+    prompts.points.push_back(yh::algo::MattingPointPrompt{QPointF(140.0, 120.0), true});
+
+    std::vector<float> prob01;
+    float score = 0.0f;
+    int chosenVar = -1;
+    QVERIFY2(
+        yh::algo::matting::decodeInteractiveMattingPrompts(
+            encoded, prompts, -1, prob01, &score, &chosenVar, &err),
+        qPrintable(err));
+    QCOMPARE(prob01.size(), static_cast<std::size_t>(w) * h);
+    QVERIFY2(score > 0.5f, qPrintable(QStringLiteral("Low EdgeSAM score: %1").arg(score)));
+
+    // 2. 三通道 RGB 引导滤波精修 + 手动覆盖校验
+    yh::algo::MattingRefineParams params;
+    params.edgeRefineStrength = 65;
+    params.expandShrinkPx = 0;
+    params.featherRadiusPx = 1;
+    params.decontaminateEdges = true;
+
+    std::vector<std::uint8_t> refinedAlpha;
+    QVERIFY(yh::algo::matting::refineMattingAlphaWorking(
+        rgb, validA, w, h, prob01, nullptr, params, refinedAlpha));
+    QCOMPARE(refinedAlpha.size(), static_cast<std::size_t>(w) * h);
+
+    // 中央朱砂纹样必须被高精度抠出，四角绢底与右侧无关青绿物件必须保持透明
+    const std::uint8_t centerAlpha = refinedAlpha[120U * w + 140U];
+    const std::uint8_t bgCornerAlpha = refinedAlpha[12U * w + 12U];
+    const std::uint8_t otherObjAlpha = refinedAlpha[120U * w + 270U];
+    QVERIFY2(centerAlpha >= 220, qPrintable(QStringLiteral("Expected center alpha >=220, got %1").arg(centerAlpha)));
+    QVERIFY2(bgCornerAlpha <= 15, qPrintable(QStringLiteral("Expected bg corner alpha <=15, got %1").arg(bgCornerAlpha)));
+    QVERIFY2(otherObjAlpha <= 30, qPrintable(QStringLiteral("Expected right object alpha <=30, got %1").arg(otherObjAlpha)));
+
+    // 3. 验证原分辨率输出构建 + 4 种 Document::applyMattingResult 模式与单步撤销
+    yh::doc::Document doc;
+    doc.loadFromRasterPixels(QSize(w, h), QStringLiteral("朱砂纹样古画"), QString(), rgba.data(), w * 4);
+    const auto srcDev = doc.projection()->compositeFullToDevice(doc, false, true);
+
+    const auto fullRes = yh::algo::matting::buildFullResMattingOutput(
+        *srcDev, QSize(w, h), QRect(0, 0, w, h), QSize(w, h), prob01, nullptr, params, true);
+    QVERIFY2(fullRes.ok && !fullRes.empty, qPrintable(fullRes.errorMessage));
+    QVERIFY(fullRes.alphaMaskDevice != nullptr);
+    QVERIFY(fullRes.foregroundRgbaDevice != nullptr);
+
+    // 3a) NewLayer 模式
+    QUuid createdId;
+    QVERIFY(doc.applyMattingResult(
+        yh::algo::MattingOutputMode::NewLayer,
+        fullRes.alphaMaskDevice,
+        fullRes.tightBoundsCanvas,
+        fullRes.foregroundRgbaDevice,
+        QStringLiteral("智能抠图"),
+        &createdId));
+    QVERIFY(!createdId.isNull());
+    QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(2));
+    const auto* matLayer = static_cast<const yh::doc::RasterLayer*>(doc.activeLayer().get());
+    std::uint8_t fgPx[4] = {}, bgPx[4] = {};
+    matLayer->paintDeviceForRead()->readRect(QRect(140, 120, 1, 1), fgPx, 4);
+    matLayer->paintDeviceForRead()->readRect(QRect(12, 12, 1, 1), bgPx, 4);
+    QVERIFY(fgPx[3] >= 220 && fgPx[0] > 150);
+    QCOMPARE(bgPx[3], static_cast<std::uint8_t>(0));
+    doc.history()->undo();
+    QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(1));
+
+    // 3b) Selection 模式
+    QVERIFY(doc.applyMattingResult(
+        yh::algo::MattingOutputMode::Selection,
+        fullRes.alphaMaskDevice,
+        fullRes.tightBoundsCanvas,
+        nullptr));
+    QVERIFY(!doc.selection()->isEmpty());
+    QVERIFY(doc.selection()->sampleAlpha(140, 120) >= 220);
+    QVERIFY(doc.selection()->sampleAlpha(12, 12) <= 15);
+    doc.history()->undo();
+    QVERIFY(doc.selection()->isEmpty());
+
+    // 3c) CutToNewLayer 模式（原层挖空 + 新层保留前景，单步撤销恢复原层）
+    const auto baseId = doc.activeLayerId();
+    QVERIFY(doc.applyMattingResult(
+        yh::algo::MattingOutputMode::CutToNewLayer,
+        fullRes.alphaMaskDevice,
+        fullRes.tightBoundsCanvas,
+        fullRes.foregroundRgbaDevice,
+        QStringLiteral("AI 剪切前景")));
+    QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(2));
+    const auto* baseAfterCut = static_cast<const yh::doc::RasterLayer*>(doc.findNode(baseId).get());
+    std::uint8_t cutHolePx[4] = {};
+    baseAfterCut->paintDeviceForRead()->readRect(QRect(140, 120, 1, 1), cutHolePx, 4);
+    QVERIFY(cutHolePx[3] <= 35);
+    doc.history()->undo();
+    QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(1));
+    baseAfterCut->paintDeviceForRead()->readRect(QRect(140, 120, 1, 1), cutHolePx, 4);
+    QCOMPARE(cutHolePx[3], static_cast<std::uint8_t>(255));
+
+    // 3d) EraseBackground 模式（删除背景仅留前景，单步撤销恢复整图）
+    QVERIFY(doc.applyMattingResult(
+        yh::algo::MattingOutputMode::EraseBackground,
+        fullRes.alphaMaskDevice,
+        fullRes.tightBoundsCanvas,
+        nullptr));
+    const auto* baseAfterEraseBg = static_cast<const yh::doc::RasterLayer*>(doc.activeLayer().get());
+    baseAfterEraseBg->paintDeviceForRead()->readRect(QRect(140, 120, 1, 1), fgPx, 4);
+    baseAfterEraseBg->paintDeviceForRead()->readRect(QRect(12, 12, 1, 1), bgPx, 4);
+    QVERIFY(fgPx[3] >= 220);
+    QCOMPARE(bgPx[3], static_cast<std::uint8_t>(0));
+    doc.history()->undo();
+    baseAfterEraseBg->paintDeviceForRead()->readRect(QRect(12, 12, 1, 1), bgPx, 4);
+    QCOMPARE(bgPx[3], static_cast<std::uint8_t>(255));
+}
+
+void TestDocumentModel::hdRestoreOpsAlignmentToneAnchorViewportFeatherAndUpscaleUndo()
+{
+    // 1. 校验 2K / 3K 目标分辨率严格满足 Seedream 16 倍数与最大像素约束
+    const QSize sz2k = yh::algo::computeHdRestoreTargetSize(QSize(800, 1200), yh::algo::HdTargetResolution::Res2K);
+    const QSize sz3k = yh::algo::computeHdRestoreTargetSize(QSize(800, 1200), yh::algo::HdTargetResolution::Res3K);
+    QCOMPARE(sz2k.width() % 16, 0);
+    QCOMPARE(sz2k.height() % 16, 0);
+    QCOMPARE(sz3k.width() % 16, 0);
+    QCOMPARE(sz3k.height() % 16, 0);
+    QVERIFY(static_cast<std::int64_t>(sz2k.width()) * sz2k.height() >= 3800000LL);
+    QVERIFY(static_cast<std::int64_t>(sz3k.width()) * sz3k.height() <= 8294400LL);
+    QVERIFY(static_cast<std::int64_t>(sz3k.width()) * sz3k.height() >= 7800000LL);
+
+    // 2. 校验全局亚像素配准（Sobel 梯度相位相关）+ 低频色调锚定（保留高频墨线、消除偏色）
+    constexpr int w = 256;
+    constexpr int h = 256;
+    std::vector<std::uint8_t> orig(static_cast<std::size_t>(w) * h * 4U, 255);
+    auto fillPainting = [&](std::vector<std::uint8_t>& buf, int shiftX, int shiftY, int castR, int castB) {
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const int sx = x - shiftX;
+                const int sy = y - shiftY;
+                int r = 216 + castR;
+                int g = 202;
+                int b = 172 + castB;
+                // 高频墨线网格与圆环
+                const bool inkStroke = (std::abs(sx - 128) <= 2 && sy >= 40 && sy <= 216)
+                    || (std::abs(sy - 128) <= 2 && sx >= 40 && sx <= 216)
+                    || (std::abs(std::hypot(sx - 128.0, sy - 128.0) - 62.0) <= 2.2);
+                if (inkStroke) {
+                    r = std::clamp(28 + castR / 2, 0, 255);
+                    g = 26;
+                    b = std::clamp(24 + castB / 2, 0, 255);
+                }
+                const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4U;
+                buf[idx + 0] = static_cast<std::uint8_t>(std::clamp(r, 0, 255));
+                buf[idx + 1] = static_cast<std::uint8_t>(std::clamp(g, 0, 255));
+                buf[idx + 2] = static_cast<std::uint8_t>(std::clamp(b, 0, 255));
+                buf[idx + 3] = 255;
+            }
+        }
+    };
+    fillPainting(orig, 0, 0, 0, 0);
+
+    std::vector<std::uint8_t> shiftedHd(static_cast<std::size_t>(w) * h * 4U, 255);
+    fillPainting(shiftedHd, 3, -2, 26, -24);
+
+    double dx = 0.0;
+    double dy = 0.0;
+    QVERIFY(yh::algo::alignHdRestoredFullImage(orig.data(), shiftedHd.data(), w, h, &dx, &dy));
+    QVERIFY2(std::fabs(dx - (-3.0)) < 0.6 && std::fabs(dy - 2.0) < 0.6,
+             qPrintable(QStringLiteral("Unexpected HD alignment shift (%1, %2)").arg(dx).arg(dy)));
+
+    QVERIFY(yh::algo::anchorHdLowFreqToneToOriginal(orig.data(), shiftedHd.data(), w, h, 0.85f));
+    const std::size_t paperIdx = (static_cast<std::size_t>(40) * w + 40U) * 4U;
+    const std::size_t inkIdx = (static_cast<std::size_t>(128) * w + 128U) * 4U;
+    QVERIFY2(std::abs(static_cast<int>(shiftedHd[paperIdx + 0]) - 216) <= 9,
+             qPrintable(QStringLiteral("Paper R not anchored: %1").arg(shiftedHd[paperIdx + 0])));
+    QVERIFY2(std::abs(static_cast<int>(shiftedHd[paperIdx + 2]) - 172) <= 9,
+             qPrintable(QStringLiteral("Paper B not anchored: %1").arg(shiftedHd[paperIdx + 2])));
+    QVERIFY2(shiftedHd[inkIdx + 0] < 60,
+             qPrintable(QStringLiteral("High-freq ink stroke washed out: %1").arg(shiftedHd[inkIdx + 0])));
+
+    // 2b. 回归测试：鲜艳重彩门神画场景（纯白+鲜红+纯黑胡须）若 AI 输出发灰泛黄蒙版，Lab 校准必须还原通透反差且绝不抬亮黑部
+    std::vector<std::uint8_t> vividOrig(static_cast<std::size_t>(w) * h * 4U, 255);
+    std::vector<std::uint8_t> veiledHd(static_cast<std::size_t>(w) * h * 4U, 255);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            const std::size_t idx = (static_cast<std::size_t>(y) * w + x) * 4U;
+            if (x < 85) {
+                // 纯白祥云 -> AI 泛黄变暗
+                vividOrig[idx + 0] = 250; vividOrig[idx + 1] = 250; vividOrig[idx + 2] = 250;
+                veiledHd[idx + 0] = 212; veiledHd[idx + 1] = 196; veiledHd[idx + 2] = 172;
+            } else if (x < 170) {
+                // 鲜艳朱红底 -> AI 褪色发灰褐
+                vividOrig[idx + 0] = 235; vividOrig[idx + 1] = 42; vividOrig[idx + 2] = 24;
+                veiledHd[idx + 0] = 186; veiledHd[idx + 1] = 92; veiledHd[idx + 2] = 74;
+            } else {
+                // 乌黑胡须/墨线 -> AI 暗部抬灰
+                vividOrig[idx + 0] = 20; vividOrig[idx + 1] = 20; vividOrig[idx + 2] = 20;
+                veiledHd[idx + 0] = 68; veiledHd[idx + 1] = 58; veiledHd[idx + 2] = 50;
+            }
+            vividOrig[idx + 3] = 255;
+            veiledHd[idx + 3] = 255;
+        }
+    }
+    QVERIFY(yh::algo::anchorHdLowFreqToneToOriginal(vividOrig.data(), veiledHd.data(), w, h, 0.85f));
+    const std::size_t whitePx = (128U * w + 40U) * 4U;
+    const std::size_t redPx = (128U * w + 128U) * 4U;
+    const std::size_t blackPx = (128U * w + 210U) * 4U;
+    QVERIFY2(veiledHd[whitePx + 2] >= 225, qPrintable(QStringLiteral("White cloud stayed yellowish: B=%1").arg(veiledHd[whitePx + 2])));
+    QVERIFY2(veiledHd[redPx + 0] >= 210 && veiledHd[redPx + 1] <= 75,
+             qPrintable(QStringLiteral("Red stayed muddy: R=%1 G=%2").arg(veiledHd[redPx + 0]).arg(veiledHd[redPx + 1])));
+    QVERIFY2(veiledHd[blackPx + 0] <= 48, qPrintable(QStringLiteral("Black beard lifted/milky: R=%1").arg(veiledHd[blackPx + 0])));
+
+    // 3. 校验「仅当前视口」内边余弦羽化（画布内边柔化渐隐，紧贴画布外边保持不透明）
+    std::vector<std::uint8_t> vpPatch(128U * 128U * 4U, 200);
+    for (std::size_t i = 0; i < 128U * 128U; ++i) {
+        vpPatch[i * 4 + 3] = 255;
+    }
+    yh::algo::applyViewportEdgeFeatherAlpha(vpPatch.data(), 128, 128, 128 * 4, true, true, false, false, 20);
+    QVERIFY(vpPatch[0 * 4 + 3] < 20);                      // 左上内角柔和渐隐
+    QCOMPARE(vpPatch[(64U * 128U + 64U) * 4U + 3], static_cast<std::uint8_t>(255)); // 中心 100% 不透明
+    QCOMPARE(vpPatch[(127U * 128U + 127U) * 4U + 3], static_cast<std::uint8_t>(255)); // 紧贴画布右下边保持不透明
+
+    // 4. 校验 Document::applyHdRestoreResult 同步超分放大画布 + excludeLayerId 卷帘无损对比 + 单步撤销还原原尺寸
+    yh::doc::Document doc;
+    doc.loadFromRasterPixels(QSize(w, h), QStringLiteral("低清古画"), QString(), orig.data(), w * 4);
+    const QSize upSize(512, 512);
+    auto hdDev = std::make_shared<yh::core::PaintDevice>(yh::core::PixelFormat::Rgba8Premul);
+    std::vector<std::uint8_t> hdBuf(static_cast<std::size_t>(upSize.width()) * upSize.height() * 4U, 255);
+    for (std::size_t i = 0; i < static_cast<std::size_t>(upSize.width()) * upSize.height(); ++i) {
+        hdBuf[i * 4 + 0] = 190;
+        hdBuf[i * 4 + 1] = 175;
+        hdBuf[i * 4 + 2] = 140;
+        hdBuf[i * 4 + 3] = 255;
+    }
+    hdDev->writeRect(QRect(QPoint(0, 0), upSize), hdBuf.data(), upSize.width() * 4);
+
+    QUuid hdLayerId;
+    QVERIFY(doc.applyHdRestoreResult(upSize, std::move(hdDev), 1.0f, QStringLiteral("高清修复 (512×512)"), &hdLayerId));
+    QVERIFY(!hdLayerId.isNull());
+    QCOMPARE(doc.canvasSize(), upSize);
+    QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(2));
+
+    // 排除高清层合成应精确还原底部升采样原画（R~216），未排除时看到高清层（R=190）
+    const auto withHd = doc.projection()->compositeViewportRegion(doc, 1.0, QRect(0, 0, 512, 512));
+    const auto withoutHd = doc.projection()->compositeViewportRegion(doc, 1.0, QRect(0, 0, 512, 512), hdLayerId);
+    const std::size_t sampleOff = (static_cast<std::size_t>(80) * 512U + 80U) * 4U;
+    QCOMPARE(withHd.pixels[sampleOff + 0], static_cast<std::uint8_t>(190));
+    QVERIFY(std::abs(static_cast<int>(withoutHd.pixels[sampleOff + 0]) - 216) <= 5);
+
+    // 单步撤销必须瞬间还原旧画布尺寸 (256x256) 与单层原画
+    doc.history()->undo();
+    QCOMPARE(doc.canvasSize(), QSize(w, h));
+    QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(1));
+    std::uint8_t restoredPx[4] = {};
+    static_cast<const yh::doc::RasterLayer*>(doc.activeLayer().get())
+        ->paintDeviceForRead()->readRect(QRect(40, 40, 1, 1), restoredPx, 4);
+    QCOMPARE(restoredPx[0], static_cast<std::uint8_t>(216));
 }
 
 void TestDocumentModel::autoColorCardDetectCalibrateRbfTweakAndBakeUndo()

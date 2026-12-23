@@ -34,6 +34,12 @@ public:
         bool singleImageEditTarget = true,
         bool hasContextImage = false);
 
+    // 内置 VL 书画高清像素修复系统提示词（诊断画质退化 + 明确保护题跋/印章/五官）
+    static QString hdEnhanceSystemPrompt(HdRestoreMode mode = HdRestoreMode::FidelityEnhance);
+
+    // 不启用 VL 时直接发送给 Seedream 5.5 的高清修复专家直发提示词
+    static QString defaultHdEnhanceDirectPrompt(HdRestoreMode mode = HdRestoreMode::FidelityEnhance);
+
     // 清洗 VL 模型输出：剥离思考标签、Markdown 围栏与多余换行/引号，返回连贯修复指令正文
     static QString sanitizeGeneratedPrompt(const QString& rawText);
 

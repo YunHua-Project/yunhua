@@ -2,10 +2,12 @@
 
 #include "algo/BlendMode.h"
 #include "document/Document.h"
+#include "editor_kit/tools/AiMattingTool.h"
 #include "editor_kit/tools/AiRestoreTool.h"
 #include "editor_kit/tools/AutoColorTool.h"
 #include "editor_kit/tools/CloneStampTool.h"
 #include "editor_kit/tools/CropTool.h"
+#include "editor_kit/tools/HdRestoreTool.h"
 #include "editor_kit/tools/LassoTool.h"
 #include "editor_kit/tools/MoveTool.h"
 #include "editor_kit/tools/SpotHealingTool.h"
@@ -189,6 +191,8 @@ PropertyInspectorPanel::PropertyInspectorPanel(QWidget* parent)
     registerPage(ToolId::CloneStamp, createCloneStampPage());
     registerPage(ToolId::SpotHealing, createSpotHealingPage());
     registerPage(ToolId::AiAutoRestore, createAiRestorePage());
+    registerPage(ToolId::AiMatting, createAiMattingPage());
+    registerPage(ToolId::HdRestore, createHdRestorePage());
     registerPage(ToolId::LayerExtract, createLayerExtractPage());
     registerPage(ToolId::AutoColor, createAutoColorPage());
     registerPage(ToolId::ManualColor, createManualColorPage());
@@ -492,9 +496,12 @@ void PropertyInspectorPanel::setAiConfigSummary(
     const QString keyBadge = hasApiKey
         ? QStringLiteral("<span style='color:#8FD694;'>已配置</span>")
         : QStringLiteral("<span style='color:#E8A860;'>未配置</span>");
-    m_aiModelStatusLabel->setText(
-        QStringLiteral("提示词 VL：%1<br/>修复模型：%2<br/>API Key：%3")
-            .arg(shownPromptModel.toHtmlEscaped(), shownRestoreModel.toHtmlEscaped(), keyBadge));
+    const QString summaryHtml = QStringLiteral("提示词 VL：%1<br/>修复模型：%2<br/>API Key：%3")
+                                    .arg(shownPromptModel.toHtmlEscaped(), shownRestoreModel.toHtmlEscaped(), keyBadge);
+    m_aiModelStatusLabel->setText(summaryHtml);
+    if (m_hdModelStatusLabel) {
+        m_hdModelStatusLabel->setText(summaryHtml);
+    }
 }
 
 void PropertyInspectorPanel::setAiBusyState(bool busy, int progressPercent, const QString& statusText)
@@ -551,6 +558,164 @@ void PropertyInspectorPanel::setAiStatusMessage(const QString& message, bool isE
         : QStringLiteral("color: #8FD694; font-size: 11px; background: transparent;"));
     m_aiStatusLabel->setText(message);
     m_aiStatusLabel->setVisible(true);
+}
+
+void PropertyInspectorPanel::setAiMattingTool(AiMattingTool* mattingTool)
+{
+    if (m_aiMattingTool == mattingTool) {
+        return;
+    }
+    if (m_aiMattingTool) {
+        disconnect(m_aiMattingTool, nullptr, this, nullptr);
+    }
+    m_aiMattingTool = mattingTool;
+    if (m_aiMattingTool) {
+        connect(m_aiMattingTool, &AiMattingTool::parametersChanged,
+                this, &PropertyInspectorPanel::syncAiMattingFieldsFromTool);
+        connect(m_aiMattingTool, &AiMattingTool::promptsChanged,
+                this, &PropertyInspectorPanel::syncAiMattingFieldsFromTool);
+    }
+    syncAiMattingFieldsFromTool();
+}
+
+void PropertyInspectorPanel::setAiMattingModelStatus(bool ready, const QString& detailText)
+{
+    if (!m_mattingModelStatusLabel) {
+        return;
+    }
+    if (ready) {
+        const QString desc = detailText.isEmpty()
+            ? QStringLiteral("EdgeSAM 3x 离线模型已就绪")
+            : detailText;
+        m_mattingModelStatusLabel->setText(
+            QStringLiteral("抠图引擎：<span style='color:#8FD694;'>%1</span>").arg(desc.toHtmlEscaped()));
+    } else {
+        const QString desc = detailText.isEmpty()
+            ? QStringLiteral("未检测到离线模型 (models/matting)")
+            : detailText;
+        m_mattingModelStatusLabel->setText(
+            QStringLiteral("抠图引擎：<span style='color:#E8A860;'>%1</span>").arg(desc.toHtmlEscaped()));
+    }
+}
+
+void PropertyInspectorPanel::setAiMattingBusyState(bool busy, int progressPercent, const QString& statusText)
+{
+    m_mattingBusy = busy;
+    const bool hasMatte = m_aiMattingTool && m_aiMattingTool->hasPreviewMatte();
+    const bool hasPrompts = m_aiMattingTool && m_aiMattingTool->hasPrompts();
+    if (m_mattingApplyBtn) {
+        m_mattingApplyBtn->setEnabled(!busy && hasMatte);
+        m_mattingApplyBtn->setText(busy ? QStringLiteral("AI 抠图计算中...") : QStringLiteral("应用抠图结果 (Enter)"));
+    }
+    if (m_mattingCancelBtn) {
+        m_mattingCancelBtn->setVisible(busy);
+    }
+    if (m_mattingProgressBar) {
+        m_mattingProgressBar->setVisible(busy);
+        m_mattingProgressBar->setValue(std::clamp(progressPercent, 0, 100));
+    }
+    if (m_mattingUndoPromptBtn) {
+        m_mattingUndoPromptBtn->setEnabled(!busy && hasPrompts);
+    }
+    if (m_mattingResetBtn) {
+        m_mattingResetBtn->setEnabled(!busy && (hasPrompts || hasMatte));
+    }
+    if (m_mattingCompareBtn) {
+        m_mattingCompareBtn->setEnabled(!busy && hasMatte);
+    }
+    if (m_mattingKeepBrushBtn) {
+        m_mattingKeepBrushBtn->setEnabled(!busy && hasMatte);
+    }
+    if (m_mattingEraseBrushBtn) {
+        m_mattingEraseBrushBtn->setEnabled(!busy && hasMatte);
+    }
+    if (m_mattingStatusLabel && !statusText.isEmpty()) {
+        m_mattingStatusLabel->setStyleSheet(QStringLiteral("color: #9BD0FF; font-size: 11px; background: transparent;"));
+        m_mattingStatusLabel->setText(statusText);
+        m_mattingStatusLabel->setVisible(true);
+    }
+}
+
+void PropertyInspectorPanel::setAiMattingStatusMessage(const QString& message, bool isError)
+{
+    if (!m_mattingStatusLabel) {
+        return;
+    }
+    if (message.isEmpty()) {
+        m_mattingStatusLabel->setVisible(false);
+        return;
+    }
+    m_mattingStatusLabel->setStyleSheet(isError
+        ? QStringLiteral("color: #F2A679; font-size: 11px; background: transparent;")
+        : QStringLiteral("color: #8FD694; font-size: 11px; background: transparent;"));
+    m_mattingStatusLabel->setText(message);
+    m_mattingStatusLabel->setVisible(true);
+}
+
+void PropertyInspectorPanel::setHdRestoreTool(HdRestoreTool* hdTool)
+{
+    if (m_hdRestoreTool == hdTool) {
+        return;
+    }
+    if (m_hdRestoreTool) {
+        disconnect(m_hdRestoreTool, nullptr, this, nullptr);
+    }
+    m_hdRestoreTool = hdTool;
+    if (m_hdRestoreTool) {
+        connect(m_hdRestoreTool, &HdRestoreTool::parametersChanged,
+                this, &PropertyInspectorPanel::syncHdRestoreFieldsFromTool);
+    }
+    syncHdRestoreFieldsFromTool();
+}
+
+void PropertyInspectorPanel::setHdBusyState(bool busy, int progressPercent, const QString& statusText)
+{
+    m_hdBusy = busy;
+    if (m_hdRunBtn) {
+        m_hdRunBtn->setEnabled(!busy);
+        m_hdRunBtn->setText(busy ? QStringLiteral("高清修复中...") : QStringLiteral("执行高清修复 (Enter)"));
+    }
+    if (m_hdCancelBtn) {
+        m_hdCancelBtn->setVisible(busy);
+    }
+    if (m_hdProgressBar) {
+        m_hdProgressBar->setVisible(busy);
+        m_hdProgressBar->setValue(std::clamp(progressPercent, 0, 100));
+    }
+    if (m_hdAnalyzePromptBtn) {
+        m_hdAnalyzePromptBtn->setEnabled(!busy);
+    }
+    const bool hasResult = !busy && m_hdRestoreTool && m_hdRestoreTool->hasResultLayer();
+    if (m_hdCurtainBtn) {
+        m_hdCurtainBtn->setEnabled(hasResult);
+    }
+    if (m_hdCompareBtn) {
+        m_hdCompareBtn->setEnabled(hasResult);
+    }
+    if (m_hdEraseResultBtn) {
+        m_hdEraseResultBtn->setEnabled(hasResult);
+    }
+    if (m_hdStatusLabel && !statusText.isEmpty()) {
+        m_hdStatusLabel->setStyleSheet(QStringLiteral("color: #9BD0FF; font-size: 11px; background: transparent;"));
+        m_hdStatusLabel->setText(statusText);
+        m_hdStatusLabel->setVisible(true);
+    }
+}
+
+void PropertyInspectorPanel::setHdStatusMessage(const QString& message, bool isError)
+{
+    if (!m_hdStatusLabel) {
+        return;
+    }
+    if (message.isEmpty()) {
+        m_hdStatusLabel->setVisible(false);
+        return;
+    }
+    m_hdStatusLabel->setStyleSheet(isError
+        ? QStringLiteral("color: #F2A679; font-size: 11px; background: transparent;")
+        : QStringLiteral("color: #8FD694; font-size: 11px; background: transparent;"));
+    m_hdStatusLabel->setText(message);
+    m_hdStatusLabel->setVisible(true);
 }
 
 void PropertyInspectorPanel::setAutoColorTool(AutoColorTool* autoColorTool)
@@ -1526,7 +1691,7 @@ QWidget* PropertyInspectorPanel::createAiRestorePage()
     layout->setContentsMargins(10, 8, 10, 8);
     layout->setSpacing(6);
 
-    layout->addWidget(createSectionTitle(QStringLiteral("AI 自动修复"), page));
+    layout->addWidget(createSectionTitle(QStringLiteral("自动修复"), page));
 
     // 当前模型与 API Key 状态卡片 + 快捷配置入口
     m_aiModelStatusLabel = new QLabel(
@@ -1887,6 +2052,639 @@ QWidget* PropertyInspectorPanel::createAiRestorePage()
             m_aiRestoreTool->setSelectionMode(checked ? AiRestoreSelectionMode::EraseResult : AiRestoreSelectionMode::Box);
         }
         syncAiRestoreFieldsFromTool();
+    });
+
+    layout->addStretch(1);
+    return page;
+}
+
+QWidget* PropertyInspectorPanel::createAiMattingPage()
+{
+    auto* page = new QWidget(m_pages);
+    page->setObjectName(QStringLiteral("aiMattingPage"));
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(10, 10, 10, 10);
+    layout->setSpacing(8);
+
+    layout->addWidget(createSectionTitle(QStringLiteral("智能抠图"), page));
+
+    m_mattingModelStatusLabel = new QLabel(QStringLiteral("抠图引擎：检测中..."), page);
+    m_mattingModelStatusLabel->setObjectName(QStringLiteral("aiMattingModelStatusLabel"));
+    m_mattingModelStatusLabel->setWordWrap(true);
+    m_mattingModelStatusLabel->setStyleSheet(QStringLiteral(
+        "color: #BDBDBD; font-size: 11px; background-color: #262626; "
+        "border: 1px solid #3C3C3C; border-radius: 3px; padding: 5px 7px;"));
+    layout->addWidget(m_mattingModelStatusLabel);
+
+    // 交互模式切换：点选/框选（默认） | 保留画笔 | 擦除画笔
+    auto* modeRow = new QHBoxLayout();
+    modeRow->setSpacing(4);
+    m_mattingPromptModeBtn = new QPushButton(QStringLiteral("点选/框选"), page);
+    m_mattingPromptModeBtn->setObjectName(QStringLiteral("aiMattingPromptModeButton"));
+    m_mattingPromptModeBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingPromptModeBtn->setCheckable(true);
+    m_mattingPromptModeBtn->setChecked(true);
+    m_mattingPromptModeBtn->setCursor(Qt::PointingHandCursor);
+
+    m_mattingKeepBrushBtn = new QPushButton(QStringLiteral("保留画笔"), page);
+    m_mattingKeepBrushBtn->setObjectName(QStringLiteral("aiMattingKeepBrushButton"));
+    m_mattingKeepBrushBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingKeepBrushBtn->setCheckable(true);
+    m_mattingKeepBrushBtn->setEnabled(false);
+    m_mattingKeepBrushBtn->setCursor(Qt::PointingHandCursor);
+
+    m_mattingEraseBrushBtn = new QPushButton(QStringLiteral("擦除画笔"), page);
+    m_mattingEraseBrushBtn->setObjectName(QStringLiteral("aiMattingEraseBrushButton"));
+    m_mattingEraseBrushBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingEraseBrushBtn->setCheckable(true);
+    m_mattingEraseBrushBtn->setEnabled(false);
+    m_mattingEraseBrushBtn->setCursor(Qt::PointingHandCursor);
+
+    modeRow->addWidget(m_mattingPromptModeBtn, 1);
+    modeRow->addWidget(m_mattingKeepBrushBtn, 1);
+    modeRow->addWidget(m_mattingEraseBrushBtn, 1);
+    layout->addLayout(modeRow);
+
+    // 手动微调画笔尺寸与清除涂抹（仅在保留/擦除画笔模式下显示）
+    m_mattingBrushWidget = new QWidget(page);
+    auto* brushLay = new QVBoxLayout(m_mattingBrushWidget);
+    brushLay->setContentsMargins(0, 0, 0, 0);
+    brushLay->setSpacing(4);
+    auto* brushTop = new QHBoxLayout();
+    brushTop->setContentsMargins(0, 0, 0, 0);
+    auto* brushTitle = new QLabel(QStringLiteral("修补画笔大小"), m_mattingBrushWidget);
+    brushTitle->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_mattingBrushSizeValueLabel = new QLabel(QStringLiteral("36 px"), m_mattingBrushWidget);
+    m_mattingBrushSizeValueLabel->setStyleSheet(QStringLiteral("color: #9E9E9E; font-size: 12px; background: transparent;"));
+    brushTop->addWidget(brushTitle);
+    brushTop->addStretch(1);
+    brushTop->addWidget(m_mattingBrushSizeValueLabel);
+    brushLay->addLayout(brushTop);
+
+    m_mattingBrushSizeSlider = new QSlider(Qt::Horizontal, m_mattingBrushWidget);
+    m_mattingBrushSizeSlider->setObjectName(QStringLiteral("aiMattingBrushSizeSlider"));
+    m_mattingBrushSizeSlider->setRange(4, 300);
+    m_mattingBrushSizeSlider->setValue(36);
+    brushLay->addWidget(m_mattingBrushSizeSlider);
+
+    m_mattingClearBrushBtn = new QPushButton(QStringLiteral("清除手动画笔修补"), m_mattingBrushWidget);
+    m_mattingClearBrushBtn->setObjectName(QStringLiteral("aiMattingClearBrushButton"));
+    m_mattingClearBrushBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingClearBrushBtn->setCursor(Qt::PointingHandCursor);
+    m_mattingClearBrushBtn->setEnabled(false);
+    brushLay->addWidget(m_mattingClearBrushBtn);
+    m_mattingBrushWidget->setVisible(false);
+    layout->addWidget(m_mattingBrushWidget);
+
+    // 提示操作行：撤销一点 | 重置 | 按住对比
+    auto* actRow = new QHBoxLayout();
+    actRow->setSpacing(4);
+    m_mattingUndoPromptBtn = new QPushButton(QStringLiteral("撤销一点"), page);
+    m_mattingUndoPromptBtn->setObjectName(QStringLiteral("aiMattingUndoPromptButton"));
+    m_mattingUndoPromptBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingUndoPromptBtn->setEnabled(false);
+    m_mattingUndoPromptBtn->setCursor(Qt::PointingHandCursor);
+
+    m_mattingResetBtn = new QPushButton(QStringLiteral("重置"), page);
+    m_mattingResetBtn->setObjectName(QStringLiteral("aiMattingResetButton"));
+    m_mattingResetBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingResetBtn->setEnabled(false);
+    m_mattingResetBtn->setCursor(Qt::PointingHandCursor);
+
+    m_mattingCompareBtn = new QPushButton(QStringLiteral("按住对比"), page);
+    m_mattingCompareBtn->setObjectName(QStringLiteral("aiMattingCompareButton"));
+    m_mattingCompareBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingCompareBtn->setToolTip(QStringLiteral("按住按钮（或在画布按住 \\ 键）瞬时查看原画，松开恢复抠图预览"));
+    m_mattingCompareBtn->setEnabled(false);
+    m_mattingCompareBtn->setCursor(Qt::PointingHandCursor);
+
+    actRow->addWidget(m_mattingUndoPromptBtn, 1);
+    actRow->addWidget(m_mattingResetBtn, 1);
+    actRow->addWidget(m_mattingCompareBtn, 1);
+    layout->addLayout(actRow);
+
+    // 预览视图切换（红膜 / 透明棋盘 / 纯白底 / 纯黑底）
+    auto* prevLbl = new QLabel(QStringLiteral("预览背景"), page);
+    prevLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_mattingPreviewModeCombo = new QComboBox(page);
+    m_mattingPreviewModeCombo->setObjectName(QStringLiteral("aiMattingPreviewModeCombo"));
+    m_mattingPreviewModeCombo->addItems({
+        QStringLiteral("红膜叠加 (定位原画)"),
+        QStringLiteral("透明棋盘格 (查透明边缘)"),
+        QStringLiteral("纯白底 (查暗边杂色)"),
+        QStringLiteral("纯黑底 (查泛黄/白边)"),
+    });
+    layout->addWidget(prevLbl);
+    layout->addWidget(m_mattingPreviewModeCombo);
+
+    // 候选粒度层级
+    auto* varLbl = new QLabel(QStringLiteral("分割粒度"), page);
+    varLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_mattingVariantCombo = new QComboBox(page);
+    m_mattingVariantCombo->setObjectName(QStringLiteral("aiMattingVariantCombo"));
+    m_mattingVariantCombo->addItems({
+        QStringLiteral("自动最佳 (推荐)"),
+        QStringLiteral("标准单目标 (头 0)"),
+        QStringLiteral("精细局部 (层 1)"),
+        QStringLiteral("中景主体 (层 2)"),
+        QStringLiteral("宽域整体 (层 3)"),
+    });
+    layout->addWidget(varLbl);
+    layout->addWidget(m_mattingVariantCombo);
+
+    // 边缘精修滑块（引导滤波强度、轮廓缩扩、羽化）
+    auto addMattingSlider = [&](const QString& titleText,
+                                const QString& objName,
+                                int minV,
+                                int maxV,
+                                int initV,
+                                const QString& initText,
+                                QSlider*& sliderOut,
+                                QLabel*& valueOut) {
+        auto* topRow = new QHBoxLayout();
+        topRow->setContentsMargins(0, 0, 0, 0);
+        auto* title = new QLabel(titleText, page);
+        title->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+        valueOut = new QLabel(initText, page);
+        valueOut->setStyleSheet(QStringLiteral("color: #9E9E9E; font-size: 12px; background: transparent;"));
+        topRow->addWidget(title);
+        topRow->addStretch(1);
+        topRow->addWidget(valueOut);
+        layout->addLayout(topRow);
+
+        sliderOut = new QSlider(Qt::Horizontal, page);
+        sliderOut->setObjectName(objName);
+        sliderOut->setRange(minV, maxV);
+        sliderOut->setValue(initV);
+        layout->addWidget(sliderOut);
+    };
+
+    addMattingSlider(QStringLiteral("边缘贴合 (RGB引导)"), QStringLiteral("aiMattingEdgeRefineSlider"), 0, 100, 65, QStringLiteral("65%"), m_mattingEdgeRefineSlider, m_mattingEdgeRefineValueLabel);
+    addMattingSlider(QStringLiteral("轮廓缩扩"), QStringLiteral("aiMattingExpandSlider"), -10, 10, 0, QStringLiteral("0 px"), m_mattingExpandSlider, m_mattingExpandValueLabel);
+    addMattingSlider(QStringLiteral("边缘羽化"), QStringLiteral("aiMattingFeatherSlider"), 0, 20, 1, QStringLiteral("1 px"), m_mattingFeatherSlider, m_mattingFeatherValueLabel);
+
+    m_mattingDecontaminateCheck = new QCheckBox(QStringLiteral("边缘去色溢 (净化泛黄底边)"), page);
+    m_mattingDecontaminateCheck->setObjectName(QStringLiteral("aiMattingDecontaminateCheck"));
+    m_mattingDecontaminateCheck->setToolTip(QStringLiteral("对半透明边缘像素进行前景色净化，消除抠出物四周残留的绢本/宣纸黄边"));
+    m_mattingDecontaminateCheck->setChecked(true);
+    layout->addWidget(m_mattingDecontaminateCheck);
+
+    // 输出方式
+    auto* outLbl = new QLabel(QStringLiteral("输出方式"), page);
+    outLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_mattingOutputModeCombo = new QComboBox(page);
+    m_mattingOutputModeCombo->setObjectName(QStringLiteral("aiMattingOutputModeCombo"));
+    m_mattingOutputModeCombo->addItems({
+        QStringLiteral("抠出到新建图层 (非破坏性)"),
+        QStringLiteral("转为文档选区 (蚂蚁线)"),
+        QStringLiteral("剪切到新建图层"),
+        QStringLiteral("删除当前图层背景"),
+    });
+    layout->addWidget(outLbl);
+    layout->addWidget(m_mattingOutputModeCombo);
+
+    m_mattingApplyBtn = new QPushButton(QStringLiteral("应用抠图结果 (Enter)"), page);
+    m_mattingApplyBtn->setObjectName(QStringLiteral("aiMattingApplyButton"));
+    m_mattingApplyBtn->setProperty("role", QStringLiteral("inspectorAction"));
+    m_mattingApplyBtn->setEnabled(false);
+    m_mattingApplyBtn->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(m_mattingApplyBtn);
+
+    m_mattingCancelBtn = new QPushButton(QStringLiteral("取消计算 (Esc)"), page);
+    m_mattingCancelBtn->setObjectName(QStringLiteral("aiMattingCancelButton"));
+    m_mattingCancelBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_mattingCancelBtn->setCursor(Qt::PointingHandCursor);
+    m_mattingCancelBtn->setVisible(false);
+    layout->addWidget(m_mattingCancelBtn);
+
+    m_mattingProgressBar = new QProgressBar(page);
+    m_mattingProgressBar->setObjectName(QStringLiteral("aiMattingProgressBar"));
+    m_mattingProgressBar->setRange(0, 100);
+    m_mattingProgressBar->setValue(0);
+    m_mattingProgressBar->setTextVisible(false);
+    m_mattingProgressBar->setFixedHeight(6);
+    m_mattingProgressBar->setStyleSheet(QStringLiteral(
+        "QProgressBar { background: #222222; border: 1px solid #3C3C3C; border-radius: 3px; }"
+        "QProgressBar::chunk { background: #4A90D9; border-radius: 2px; }"));
+    m_mattingProgressBar->setVisible(false);
+    layout->addWidget(m_mattingProgressBar);
+
+    m_mattingStatusLabel = new QLabel(page);
+    m_mattingStatusLabel->setObjectName(QStringLiteral("aiMattingStatusLabel"));
+    m_mattingStatusLabel->setWordWrap(true);
+    m_mattingStatusLabel->setVisible(false);
+    layout->addWidget(m_mattingStatusLabel);
+
+    auto* hintLbl = new QLabel(
+        QStringLiteral("拖拽拉框选中目标，左键点击添加保留点 (+)，右键或 Alt+点击添加排除点 (−)；按住 \\ 对比原图，Backspace 撤销上一点，[ / ] 调画笔。"),
+        page);
+    hintLbl->setWordWrap(true);
+    hintLbl->setStyleSheet(QStringLiteral("color: #969696; font-size: 11px; background: transparent;"));
+    layout->addWidget(hintLbl);
+
+    connect(m_mattingPromptModeBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setInteractionMode(AiMattingInteractionMode::Prompt);
+        }
+        syncAiMattingFieldsFromTool();
+    });
+    connect(m_mattingKeepBrushBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setInteractionMode(AiMattingInteractionMode::KeepBrush);
+        }
+        syncAiMattingFieldsFromTool();
+    });
+    connect(m_mattingEraseBrushBtn, &QPushButton::clicked, this, [this]() {
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setInteractionMode(AiMattingInteractionMode::EraseBrush);
+        }
+        syncAiMattingFieldsFromTool();
+    });
+    connect(m_mattingBrushSizeSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_mattingBrushSizeValueLabel->setText(QStringLiteral("%1 px").arg(val));
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setBrushDiameter(val);
+        }
+    });
+    connect(m_mattingClearBrushBtn, &QPushButton::clicked, this, [this]() {
+        if (m_aiMattingTool) {
+            m_aiMattingTool->clearManualBrushEdits();
+        }
+    });
+    connect(m_mattingUndoPromptBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::aiMattingUndoPromptRequested);
+    connect(m_mattingResetBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::aiMattingResetRequested);
+    connect(m_mattingCompareBtn, &QPushButton::pressed, this, [this]() {
+        if (m_aiMattingTool) {
+            m_aiMattingTool->setComparingOriginal(true);
+        }
+        emit aiMattingCompareOriginalChanged(true);
+    });
+    connect(m_mattingCompareBtn, &QPushButton::released, this, [this]() {
+        if (m_aiMattingTool) {
+            m_aiMattingTool->setComparingOriginal(false);
+        }
+        emit aiMattingCompareOriginalChanged(false);
+    });
+    connect(m_mattingPreviewModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_syncingMatting && m_aiMattingTool && idx >= 0 && idx <= 3) {
+            m_aiMattingTool->setPreviewMode(static_cast<algo::MattingPreviewMode>(idx));
+        }
+    });
+    connect(m_mattingVariantCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_syncingMatting && m_aiMattingTool && idx >= 0 && idx <= 4) {
+            m_aiMattingTool->setMaskVariant(idx - 1); // 0 -> -1(auto), 1..4 -> 0..3
+        }
+    });
+    connect(m_mattingEdgeRefineSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_mattingEdgeRefineValueLabel->setText(QStringLiteral("%1%").arg(val));
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setEdgeRefineStrength(val);
+        }
+    });
+    connect(m_mattingExpandSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_mattingExpandValueLabel->setText(val > 0 ? QStringLiteral("+%1 px").arg(val) : QStringLiteral("%1 px").arg(val));
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setExpandShrinkPx(val);
+        }
+    });
+    connect(m_mattingFeatherSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_mattingFeatherValueLabel->setText(QStringLiteral("%1 px").arg(val));
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setFeatherRadiusPx(val);
+        }
+    });
+    connect(m_mattingDecontaminateCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_syncingMatting && m_aiMattingTool) {
+            m_aiMattingTool->setDecontaminateEdges(checked);
+        }
+    });
+    connect(m_mattingOutputModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_syncingMatting && m_aiMattingTool && idx >= 0 && idx <= 3) {
+            m_aiMattingTool->setOutputMode(static_cast<algo::MattingOutputMode>(idx));
+        }
+    });
+    connect(m_mattingApplyBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::aiMattingApplyRequested);
+    connect(m_mattingCancelBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::aiMattingCancelRequested);
+
+    layout->addStretch(1);
+    return page;
+}
+
+QWidget* PropertyInspectorPanel::createHdRestorePage()
+{
+    auto* page = new QWidget(m_pages);
+    page->setObjectName(QStringLiteral("hdRestorePage"));
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(10, 10, 10, 10);
+    layout->setSpacing(8);
+
+    layout->addWidget(createSectionTitle(QStringLiteral("高清修复"), page));
+
+    // 模型与配置摘要卡片
+    auto* cfgCard = new QWidget(page);
+    cfgCard->setStyleSheet(QStringLiteral(
+        "QWidget { background-color: #262626; border: 1px solid #3C3C3C; border-radius: 3px; }"));
+    auto* cfgLay = new QHBoxLayout(cfgCard);
+    cfgLay->setContentsMargins(7, 6, 7, 6);
+    cfgLay->setSpacing(6);
+
+    m_hdModelStatusLabel = new QLabel(QStringLiteral("提示词 VL：doubao-seed-2-1-pro-260915<br/>修复模型：doubao-seedream-5-5-261028"), cfgCard);
+    m_hdModelStatusLabel->setObjectName(QStringLiteral("hdModelStatusLabel"));
+    m_hdModelStatusLabel->setWordWrap(true);
+    m_hdModelStatusLabel->setStyleSheet(QStringLiteral("color: #BDBDBD; font-size: 11px; border: none; background: transparent;"));
+
+    auto* cfgBtn = new QPushButton(QStringLiteral("配置"), cfgCard);
+    cfgBtn->setObjectName(QStringLiteral("hdSettingsButton"));
+    cfgBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    cfgBtn->setFixedWidth(44);
+    cfgBtn->setCursor(Qt::PointingHandCursor);
+    connect(cfgBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::aiSettingsRequested);
+
+    cfgLay->addWidget(m_hdModelStatusLabel, 1);
+    cfgLay->addWidget(cfgBtn, 0, Qt::AlignTop);
+    layout->addWidget(cfgCard);
+
+    // 1. 修复模式
+    auto* modeLbl = new QLabel(QStringLiteral("修复模式"), page);
+    modeLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_hdModeCombo = new QComboBox(page);
+    m_hdModeCombo->setObjectName(QStringLiteral("hdModeCombo"));
+    m_hdModeCombo->addItems({
+        QStringLiteral("保真提清 (推荐·变清晰)"),
+        QStringLiteral("高清去瑕 (提清+清污除折)"),
+        QStringLiteral("深度重构 (重度模糊翻新)"),
+    });
+    layout->addWidget(modeLbl);
+    layout->addWidget(m_hdModeCombo);
+
+    // 2. 处理范围（整幅画面 / 仅当前视口）
+    auto* scopeLbl = new QLabel(QStringLiteral("修复范围"), page);
+    scopeLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_hdScopeCombo = new QComboBox(page);
+    m_hdScopeCombo->setObjectName(QStringLiteral("hdScopeCombo"));
+    m_hdScopeCombo->addItems({
+        QStringLiteral("整幅画面 (单次高清重建)"),
+        QStringLiteral("仅当前视口 (超大图局部1:1精修)"),
+    });
+    layout->addWidget(scopeLbl);
+    layout->addWidget(m_hdScopeCombo);
+
+    // 3. 目标分辨率规格（原尺寸 / 2K / 3K）
+    auto* resLbl = new QLabel(QStringLiteral("清晰度规格"), page);
+    resLbl->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_hdResolutionCombo = new QComboBox(page);
+    m_hdResolutionCombo->setObjectName(QStringLiteral("hdResolutionCombo"));
+    m_hdResolutionCombo->addItems({
+        QStringLiteral("原尺寸精修"),
+        QStringLiteral("2K 高清 (~400万像素)"),
+        QStringLiteral("3K 超清 (~830万像素)"),
+    });
+    m_hdResolutionCombo->setCurrentIndex(0);
+    layout->addWidget(resLbl);
+    layout->addWidget(m_hdResolutionCombo);
+
+    m_hdUpscaleCanvasCheck = new QCheckBox(QStringLiteral("低清图同步超分放大画布"), page);
+    m_hdUpscaleCanvasCheck->setObjectName(QStringLiteral("hdUpscaleCanvasCheck"));
+    m_hdUpscaleCanvasCheck->setToolTip(QStringLiteral("当原图分辨率低于所选 2K/3K 规格时，自动同步提升画布为真超清分辨率（支持 Ctrl+Z 退回原尺寸）"));
+    m_hdUpscaleCanvasCheck->setChecked(true);
+    layout->addWidget(m_hdUpscaleCanvasCheck);
+
+    // 4. VL 诊断提示词预览与微调
+    auto* promptHeader = new QHBoxLayout();
+    promptHeader->setContentsMargins(0, 0, 0, 0);
+    promptHeader->setSpacing(4);
+    m_hdUseVlCheck = new QCheckBox(QStringLiteral("VL 智能诊断"), page);
+    m_hdUseVlCheck->setObjectName(QStringLiteral("hdUseVlCheck"));
+    m_hdUseVlCheck->setToolTip(QStringLiteral("先用豆包 Seed VL 诊断模糊噪点并定位题跋/印章/五官保护区，防乱码改字"));
+    m_hdUseVlCheck->setChecked(true);
+
+    m_hdAnalyzePromptBtn = new QPushButton(QStringLiteral("生成诊断指令"), page);
+    m_hdAnalyzePromptBtn->setObjectName(QStringLiteral("hdAnalyzePromptButton"));
+    m_hdAnalyzePromptBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_hdAnalyzePromptBtn->setCursor(Qt::PointingHandCursor);
+    m_hdAnalyzePromptBtn->setStyleSheet(QStringLiteral("padding: 2px 6px; font-size: 11px;"));
+    promptHeader->addWidget(m_hdUseVlCheck);
+    promptHeader->addStretch(1);
+    promptHeader->addWidget(m_hdAnalyzePromptBtn);
+    layout->addLayout(promptHeader);
+
+    m_hdPromptEdit = new QPlainTextEdit(page);
+    m_hdPromptEdit->setObjectName(QStringLiteral("hdPromptEdit"));
+    m_hdPromptEdit->setPlaceholderText(QStringLiteral("留空将自动诊断或按预设执行；也可先生成预览后微调"));
+    m_hdPromptEdit->setFixedHeight(58);
+    m_hdPromptEdit->setStyleSheet(QStringLiteral(
+        "QPlainTextEdit { background-color: #222222; color: #E6E6E6; border: 1px solid #4A4A4A; "
+        "border-radius: 3px; padding: 4px 6px; font-size: 11px; }"
+        "QPlainTextEdit:focus { border: 1px solid #5294E2; }"));
+    layout->addWidget(m_hdPromptEdit);
+
+    // 5. 主执行区 + 进度条 + 状态反馈
+    m_hdRunBtn = new QPushButton(QStringLiteral("执行高清修复 (Enter)"), page);
+    m_hdRunBtn->setObjectName(QStringLiteral("hdRunRestoreButton"));
+    m_hdRunBtn->setProperty("role", QStringLiteral("inspectorAction"));
+    m_hdRunBtn->setCursor(Qt::PointingHandCursor);
+    layout->addWidget(m_hdRunBtn);
+
+    m_hdCancelBtn = new QPushButton(QStringLiteral("取消当前任务 (Esc)"), page);
+    m_hdCancelBtn->setObjectName(QStringLiteral("hdCancelRestoreButton"));
+    m_hdCancelBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_hdCancelBtn->setCursor(Qt::PointingHandCursor);
+    m_hdCancelBtn->setVisible(false);
+    layout->addWidget(m_hdCancelBtn);
+
+    m_hdProgressBar = new QProgressBar(page);
+    m_hdProgressBar->setObjectName(QStringLiteral("hdProgressBar"));
+    m_hdProgressBar->setRange(0, 100);
+    m_hdProgressBar->setValue(0);
+    m_hdProgressBar->setTextVisible(false);
+    m_hdProgressBar->setFixedHeight(6);
+    m_hdProgressBar->setStyleSheet(QStringLiteral(
+        "QProgressBar { background: #222222; border: 1px solid #3C3C3C; border-radius: 3px; }"
+        "QProgressBar::chunk { background: #4A90D9; border-radius: 2px; }"));
+    m_hdProgressBar->setVisible(false);
+    layout->addWidget(m_hdProgressBar);
+
+    m_hdStatusLabel = new QLabel(page);
+    m_hdStatusLabel->setObjectName(QStringLiteral("hdStatusLabel"));
+    m_hdStatusLabel->setWordWrap(true);
+    m_hdStatusLabel->setVisible(false);
+    layout->addWidget(m_hdStatusLabel);
+
+    // 6. 审阅闭环区：卷帘对比 | 按住对比 | 擦回原画
+    auto* reviewRow = new QHBoxLayout();
+    reviewRow->setSpacing(4);
+    m_hdCurtainBtn = new QPushButton(QStringLiteral("卷帘对比"), page);
+    m_hdCurtainBtn->setObjectName(QStringLiteral("hdCurtainButton"));
+    m_hdCurtainBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_hdCurtainBtn->setToolTip(QStringLiteral("在画布上显示可左右拖拽的分屏卷帘，实时对比修复前与高清修复后效果"));
+    m_hdCurtainBtn->setCheckable(true);
+    m_hdCurtainBtn->setEnabled(false);
+    m_hdCurtainBtn->setCursor(Qt::PointingHandCursor);
+
+    m_hdCompareBtn = new QPushButton(QStringLiteral("按住对比"), page);
+    m_hdCompareBtn->setObjectName(QStringLiteral("hdCompareOriginalButton"));
+    m_hdCompareBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_hdCompareBtn->setToolTip(QStringLiteral("按住按钮（或在画布按住 \\ 键）瞬时隐藏高清层对比原画"));
+    m_hdCompareBtn->setEnabled(false);
+    m_hdCompareBtn->setCursor(Qt::PointingHandCursor);
+
+    m_hdEraseResultBtn = new QPushButton(QStringLiteral("擦回原画"), page);
+    m_hdEraseResultBtn->setObjectName(QStringLiteral("hdEraseResultButton"));
+    m_hdEraseResultBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
+    m_hdEraseResultBtn->setToolTip(QStringLiteral("柔边擦除高清修复层局部（如极小题跋字），露出底层无损原画"));
+    m_hdEraseResultBtn->setCheckable(true);
+    m_hdEraseResultBtn->setEnabled(false);
+    m_hdEraseResultBtn->setCursor(Qt::PointingHandCursor);
+
+    reviewRow->addWidget(m_hdCurtainBtn, 1);
+    reviewRow->addWidget(m_hdCompareBtn, 1);
+    reviewRow->addWidget(m_hdEraseResultBtn, 1);
+    layout->addLayout(reviewRow);
+
+    // 擦回原画笔刷大小（仅在擦回模式下展开）
+    m_hdBrushWidget = new QWidget(page);
+    auto* brushLay = new QVBoxLayout(m_hdBrushWidget);
+    brushLay->setContentsMargins(0, 0, 0, 0);
+    brushLay->setSpacing(3);
+    auto* bTop = new QHBoxLayout();
+    bTop->setContentsMargins(0, 0, 0, 0);
+    auto* bTitle = new QLabel(QStringLiteral("擦回画笔大小"), m_hdBrushWidget);
+    bTitle->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_hdBrushSizeValueLabel = new QLabel(QStringLiteral("48 px"), m_hdBrushWidget);
+    m_hdBrushSizeValueLabel->setStyleSheet(QStringLiteral("color: #9E9E9E; font-size: 12px; background: transparent;"));
+    bTop->addWidget(bTitle);
+    bTop->addStretch(1);
+    bTop->addWidget(m_hdBrushSizeValueLabel);
+    brushLay->addLayout(bTop);
+
+    m_hdBrushSizeSlider = new QSlider(Qt::Horizontal, m_hdBrushWidget);
+    m_hdBrushSizeSlider->setObjectName(QStringLiteral("hdBrushSizeSlider"));
+    m_hdBrushSizeSlider->setRange(6, 300);
+    m_hdBrushSizeSlider->setValue(48);
+    brushLay->addWidget(m_hdBrushSizeSlider);
+    m_hdBrushWidget->setVisible(false);
+    layout->addWidget(m_hdBrushWidget);
+
+    // 7. 色调保护与融合强度
+    m_hdPreserveToneCheck = new QCheckBox(QStringLiteral("保持原画色调 (防偏色)"), page);
+    m_hdPreserveToneCheck->setObjectName(QStringLiteral("hdPreserveToneCheck"));
+    m_hdPreserveToneCheck->setToolTip(QStringLiteral("100% 保留高清细节纹理，同时将整体低频色温与明度锚定回原画包浆基准"));
+    m_hdPreserveToneCheck->setChecked(true);
+    layout->addWidget(m_hdPreserveToneCheck);
+
+    auto* strTop = new QHBoxLayout();
+    strTop->setContentsMargins(0, 0, 0, 0);
+    auto* strTitle = new QLabel(QStringLiteral("修复强度 (图层不透明度)"), page);
+    strTitle->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px; background: transparent;"));
+    m_hdStrengthValueLabel = new QLabel(QStringLiteral("100%"), page);
+    m_hdStrengthValueLabel->setStyleSheet(QStringLiteral("color: #9E9E9E; font-size: 12px; background: transparent;"));
+    strTop->addWidget(strTitle);
+    strTop->addStretch(1);
+    strTop->addWidget(m_hdStrengthValueLabel);
+    layout->addLayout(strTop);
+
+    m_hdStrengthSlider = new QSlider(Qt::Horizontal, page);
+    m_hdStrengthSlider->setObjectName(QStringLiteral("hdStrengthSlider"));
+    m_hdStrengthSlider->setRange(0, 100);
+    m_hdStrengthSlider->setValue(100);
+    layout->addWidget(m_hdStrengthSlider);
+
+    auto* hintLbl = new QLabel(
+        QStringLiteral("完成后自动开启画布「卷帘对比」，放大拖动分割线可逐像素检查清晰度；按住 \\ 键对比原图，个别小字可用「擦回原画」柔边退回。"),
+        page);
+    hintLbl->setWordWrap(true);
+    hintLbl->setStyleSheet(QStringLiteral("color: #969696; font-size: 11px; background: transparent;"));
+    layout->addWidget(hintLbl);
+
+    connect(m_hdModeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_syncingHd && m_hdRestoreTool && idx >= 0 && idx <= 2) {
+            m_hdRestoreTool->setHdMode(static_cast<ai::HdRestoreMode>(idx));
+        }
+    });
+    connect(m_hdScopeCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_syncingHd && m_hdRestoreTool && idx >= 0 && idx <= 1) {
+            m_hdRestoreTool->setScope(static_cast<ai::HdRestoreScope>(idx));
+        }
+        syncHdRestoreFieldsFromTool();
+    });
+    connect(m_hdResolutionCombo, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int idx) {
+        if (!m_syncingHd && m_hdRestoreTool && idx >= 0 && idx <= 2) {
+            m_hdRestoreTool->setResolutionPreset(static_cast<ai::HdRestoreResolutionPreset>(idx));
+        }
+        syncHdRestoreFieldsFromTool();
+    });
+    connect(m_hdUpscaleCanvasCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            m_hdRestoreTool->setUpscaleCanvasWhenHigher(checked);
+        }
+    });
+    connect(m_hdUseVlCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            m_hdRestoreTool->setUseVlAnalyze(checked);
+        }
+    });
+    connect(m_hdAnalyzePromptBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::hdAnalyzePromptRequested);
+    connect(m_hdPromptEdit, &QPlainTextEdit::textChanged, this, [this]() {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            m_hdRestoreTool->setCustomPrompt(m_hdPromptEdit->toPlainText());
+        }
+    });
+    connect(m_hdPreserveToneCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            m_hdRestoreTool->setPreserveTone(checked);
+        }
+    });
+    connect(m_hdStrengthSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_hdStrengthValueLabel->setText(QStringLiteral("%1%").arg(val));
+        if (!m_syncingHd && m_hdRestoreTool) {
+            m_hdRestoreTool->setStrength(val);
+            emit hdStrengthChanged(val, !m_hdStrengthSlider->isSliderDown());
+        }
+    });
+    connect(m_hdStrengthSlider, &QSlider::sliderReleased, this, [this]() {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            emit hdStrengthChanged(m_hdStrengthSlider->value(), true);
+        }
+    });
+    connect(m_hdRunBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::hdRestoreTriggered);
+    connect(m_hdCancelBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::hdRestoreCancelRequested);
+    connect(m_hdCurtainBtn, &QPushButton::clicked, this, [this](bool checked) {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            if (checked) {
+                m_hdRestoreTool->setInteractionMode(HdRestoreInteractionMode::Review);
+            }
+            m_hdRestoreTool->setCurtainEnabled(checked);
+        }
+        syncHdRestoreFieldsFromTool();
+    });
+    connect(m_hdCompareBtn, &QPushButton::pressed, this, [this]() {
+        if (m_hdRestoreTool) {
+            m_hdRestoreTool->setComparingOriginal(true);
+        }
+        emit hdCompareOriginalChanged(true);
+    });
+    connect(m_hdCompareBtn, &QPushButton::released, this, [this]() {
+        if (m_hdRestoreTool) {
+            m_hdRestoreTool->setComparingOriginal(false);
+        }
+        emit hdCompareOriginalChanged(false);
+    });
+    connect(m_hdEraseResultBtn, &QPushButton::clicked, this, [this](bool checked) {
+        if (!m_syncingHd && m_hdRestoreTool) {
+            if (checked) {
+                m_hdRestoreTool->setCurtainEnabled(false);
+                m_hdRestoreTool->setInteractionMode(HdRestoreInteractionMode::EraseResult);
+            } else {
+                m_hdRestoreTool->setInteractionMode(HdRestoreInteractionMode::Review);
+            }
+        }
+        syncHdRestoreFieldsFromTool();
+    });
+    connect(m_hdBrushSizeSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_hdBrushSizeValueLabel->setText(QStringLiteral("%1 px").arg(val));
+        if (!m_syncingHd && m_hdRestoreTool) {
+            m_hdRestoreTool->setEraseBrushDiameter(val);
+        }
     });
 
     layout->addStretch(1);
@@ -3475,6 +4273,113 @@ void PropertyInspectorPanel::syncAiRestoreFieldsFromTool()
     }
     m_aiLoadSelBtn->setEnabled(!m_aiBusy && m_document && !m_document->selection()->isEmpty());
     m_syncingAi = false;
+}
+
+void PropertyInspectorPanel::syncAiMattingFieldsFromTool()
+{
+    if (!m_aiMattingTool || !m_mattingPromptModeBtn) {
+        return;
+    }
+    m_syncingMatting = true;
+    const AiMattingInteractionMode mode = m_aiMattingTool->interactionMode();
+    const bool hasPrompts = m_aiMattingTool->hasPrompts();
+    const bool hasMatte = m_aiMattingTool->hasPreviewMatte();
+    const bool hasManual = m_aiMattingTool->hasManualBrushEdits();
+
+    m_mattingPromptModeBtn->setChecked(mode == AiMattingInteractionMode::Prompt);
+    m_mattingKeepBrushBtn->setChecked(mode == AiMattingInteractionMode::KeepBrush);
+    m_mattingEraseBrushBtn->setChecked(mode == AiMattingInteractionMode::EraseBrush);
+    m_mattingKeepBrushBtn->setEnabled(!m_mattingBusy && hasMatte);
+    m_mattingEraseBrushBtn->setEnabled(!m_mattingBusy && hasMatte);
+
+    if (m_mattingBrushWidget) {
+        m_mattingBrushWidget->setVisible(
+            mode == AiMattingInteractionMode::KeepBrush || mode == AiMattingInteractionMode::EraseBrush);
+    }
+    if (m_mattingBrushSizeSlider && m_mattingBrushSizeValueLabel) {
+        m_mattingBrushSizeSlider->setValue(m_aiMattingTool->brushDiameter());
+        m_mattingBrushSizeValueLabel->setText(QStringLiteral("%1 px").arg(m_aiMattingTool->brushDiameter()));
+    }
+    if (m_mattingClearBrushBtn) {
+        m_mattingClearBrushBtn->setEnabled(!m_mattingBusy && hasManual);
+    }
+    if (m_mattingUndoPromptBtn) {
+        m_mattingUndoPromptBtn->setEnabled(!m_mattingBusy && hasPrompts);
+    }
+    if (m_mattingResetBtn) {
+        m_mattingResetBtn->setEnabled(!m_mattingBusy && (hasPrompts || hasMatte));
+    }
+    if (m_mattingCompareBtn) {
+        m_mattingCompareBtn->setEnabled(!m_mattingBusy && hasMatte);
+    }
+    if (m_mattingPreviewModeCombo) {
+        m_mattingPreviewModeCombo->setCurrentIndex(static_cast<int>(m_aiMattingTool->previewMode()));
+    }
+    if (m_mattingVariantCombo) {
+        m_mattingVariantCombo->setCurrentIndex(std::clamp(m_aiMattingTool->refineParams().maskVariant + 1, 0, 4));
+    }
+    if (m_mattingEdgeRefineSlider && m_mattingEdgeRefineValueLabel) {
+        const int v = m_aiMattingTool->refineParams().edgeRefineStrength;
+        m_mattingEdgeRefineSlider->setValue(v);
+        m_mattingEdgeRefineValueLabel->setText(QStringLiteral("%1%").arg(v));
+    }
+    if (m_mattingExpandSlider && m_mattingExpandValueLabel) {
+        const int v = m_aiMattingTool->refineParams().expandShrinkPx;
+        m_mattingExpandSlider->setValue(v);
+        m_mattingExpandValueLabel->setText(v > 0 ? QStringLiteral("+%1 px").arg(v) : QStringLiteral("%1 px").arg(v));
+    }
+    if (m_mattingFeatherSlider && m_mattingFeatherValueLabel) {
+        const int v = m_aiMattingTool->refineParams().featherRadiusPx;
+        m_mattingFeatherSlider->setValue(v);
+        m_mattingFeatherValueLabel->setText(QStringLiteral("%1 px").arg(v));
+    }
+    if (m_mattingDecontaminateCheck) {
+        m_mattingDecontaminateCheck->setChecked(m_aiMattingTool->refineParams().decontaminateEdges);
+    }
+    if (m_mattingOutputModeCombo) {
+        m_mattingOutputModeCombo->setCurrentIndex(static_cast<int>(m_aiMattingTool->outputMode()));
+    }
+    if (m_mattingApplyBtn) {
+        m_mattingApplyBtn->setEnabled(!m_mattingBusy && hasMatte);
+    }
+    m_syncingMatting = false;
+}
+
+void PropertyInspectorPanel::syncHdRestoreFieldsFromTool()
+{
+    if (!m_hdRestoreTool || !m_hdModeCombo) {
+        return;
+    }
+    m_syncingHd = true;
+    m_hdModeCombo->setCurrentIndex(static_cast<int>(m_hdRestoreTool->hdMode()));
+    m_hdScopeCombo->setCurrentIndex(static_cast<int>(m_hdRestoreTool->scope()));
+    m_hdResolutionCombo->setCurrentIndex(static_cast<int>(m_hdRestoreTool->resolutionPreset()));
+
+    const bool allowCanvasUpscale = (m_hdRestoreTool->scope() == ai::HdRestoreScope::FullImage)
+        && (m_hdRestoreTool->resolutionPreset() != ai::HdRestoreResolutionPreset::Original);
+    m_hdUpscaleCanvasCheck->setEnabled(allowCanvasUpscale);
+    m_hdUpscaleCanvasCheck->setChecked(m_hdRestoreTool->upscaleCanvasWhenHigher());
+
+    m_hdUseVlCheck->setChecked(m_hdRestoreTool->useVlAnalyze());
+    if (m_hdPromptEdit->toPlainText() != m_hdRestoreTool->customPrompt()) {
+        m_hdPromptEdit->setPlainText(m_hdRestoreTool->customPrompt());
+    }
+    m_hdPreserveToneCheck->setChecked(m_hdRestoreTool->preserveTone());
+    m_hdStrengthSlider->setValue(m_hdRestoreTool->strength());
+    m_hdStrengthValueLabel->setText(QStringLiteral("%1%").arg(m_hdRestoreTool->strength()));
+
+    const bool hasResult = m_hdRestoreTool->hasResultLayer();
+    const bool isErase = (m_hdRestoreTool->interactionMode() == HdRestoreInteractionMode::EraseResult);
+    m_hdCurtainBtn->setEnabled(!m_hdBusy && hasResult);
+    m_hdCurtainBtn->setChecked(hasResult && m_hdRestoreTool->isCurtainEnabled());
+    m_hdCompareBtn->setEnabled(!m_hdBusy && hasResult);
+    m_hdEraseResultBtn->setEnabled(!m_hdBusy && hasResult);
+    m_hdEraseResultBtn->setChecked(hasResult && isErase);
+    m_hdBrushWidget->setVisible(hasResult && isErase);
+    m_hdBrushSizeSlider->setValue(m_hdRestoreTool->eraseBrushDiameter());
+    m_hdBrushSizeValueLabel->setText(QStringLiteral("%1 px").arg(m_hdRestoreTool->eraseBrushDiameter()));
+
+    m_syncingHd = false;
 }
 
 void PropertyInspectorPanel::syncAutoColorButtons()

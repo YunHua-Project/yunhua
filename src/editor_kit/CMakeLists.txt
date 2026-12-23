@@ -18,6 +18,10 @@ add_library(yunhua_editor_kit STATIC
     tools/SpotHealingTool.cpp
     tools/AiRestoreTool.h
     tools/AiRestoreTool.cpp
+    tools/AiMattingTool.h
+    tools/AiMattingTool.cpp
+    tools/HdRestoreTool.h
+    tools/HdRestoreTool.cpp
     tools/AutoColorTool.h
     tools/AutoColorTool.cpp
     tools/BuiltinTools.h
