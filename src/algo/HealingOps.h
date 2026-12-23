@@ -36,13 +36,37 @@ bool applySpotHealingRoi(
     const SpotHealingParams& params,
     std::uint8_t* dstOutRgba8Premul);
 
+// 高保真重采样预乘 RGBA8 图像（放大采用 Lanczos4 锐利保边，缩小采用 Area 抗锯齿面积平均）
+bool resizeRgba8Premul(
+    const std::uint8_t* srcRgba8Premul,
+    int srcWidth,
+    int srcHeight,
+    int srcStrideBytes,
+    int dstWidth,
+    int dstHeight,
+    std::uint8_t* dstRgba8Premul,
+    int dstStrideBytes);
+
+// 基于未涂抹区域高通结构对 AI 返回的局部 ROI 做亚像素配准（相位相关初估计 + 掩码高斯牛顿平移/微缩放精化）：
+// - 消除生成式图像编辑模型常见的 1..12px 轻微偏移或微缩放，避免墨线与纹理在蒙版边缘错位/重影；
+// - 仅当未涂抹区高通相似度确实提升时才应用重采样，否则原样拷贝并返回 false。
+bool alignAiRestoredRoi(
+    const std::uint8_t* origContextRgba8Premul,
+    const std::uint8_t* aiRestoredRgba8Premul,
+    const std::uint8_t* paintedMaskAlpha8,
+    int width,
+    int height,
+    std::uint8_t* alignedOutRgba8Premul,
+    double* outShiftX = nullptr,
+    double* outShiftY = nullptr);
+
 // 将在线 AI 模型返回的修复结果图无缝融合至目标图层（支持新图层非破坏性输出与当前图层直接融合）：
-// - origContextRgba8Premul: 发送给 AI 前的原始上下文 ROI（用于边缘光影/白平衡自动对齐）
+// - origContextRgba8Premul: 发送给 AI 前的原始上下文 ROI（用于边缘低频光影/白平衡自动对齐）
 // - dstBaseRgba8Premul:     待写入目标图层的既有像素（写入新图层时传全零缓冲）
 // - aiRestoredRgba8Premul:  AI 返回并缩放对齐至 ROI 尺寸的修复结果像素 (预乘 RGBA8)
 // - paintedMaskAlpha8:      用户手动涂抹的待修复区域蒙版 (Alpha8)
 // - featherRadiusPx:        边缘羽化半径 (0..32 px)
-// - seamlessColorMatch:     是否启用边界调和色彩对齐（消除模型轻微色温/亮度漂移接缝）
+// - seamlessColorMatch:     是否启用低频边界调和色彩对齐（消除模型轻微色温/亮度漂移接缝）
 bool blendAiRestoredRoi(
     const std::uint8_t* origContextRgba8Premul,
     const std::uint8_t* dstBaseRgba8Premul,

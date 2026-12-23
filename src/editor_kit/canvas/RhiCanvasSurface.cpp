@@ -1,6 +1,7 @@
 #include "editor_kit/canvas/RhiCanvasSurface.h"
 
 #include "document/Document.h"
+#include "editor_kit/canvas/ICanvasSceneAdapter.h"
 #include "editor_kit/tools/ToolManager.h"
 
 #include <QGuiApplication>
@@ -71,6 +72,7 @@ RhiCanvasSurface::RhiCanvasSurface(QWidget* parent)
 
 void RhiCanvasSurface::setDocument(doc::Document* document)
 {
+    m_sceneAdapter = nullptr;
     m_document = document;
     m_cachedAntsRev = 0;
     m_antsPixels.clear();
@@ -79,6 +81,40 @@ void RhiCanvasSurface::setDocument(doc::Document* document)
         onSelectionChanged();
     } else {
         m_antsTimer.stop();
+        requestRedraw();
+    }
+}
+
+void RhiCanvasSurface::setSceneAdapter(ICanvasSceneAdapter* adapter)
+{
+    if (m_sceneAdapter == adapter) {
+        return;
+    }
+    if (m_sceneAdapter) {
+        disconnect(m_sceneAdapter, nullptr, this, nullptr);
+    }
+    m_document = nullptr;
+    m_antsTimer.stop();
+    m_antsPixels.clear();
+    m_sceneAdapter = adapter;
+    if (m_sceneAdapter) {
+        connect(m_sceneAdapter, &ICanvasSceneAdapter::canvasSizeChanged, this, &RhiCanvasSurface::setCanvasSize);
+        connect(m_sceneAdapter, &ICanvasSceneAdapter::sceneRedrawRequested, this, &RhiCanvasSurface::requestRedraw);
+        connect(m_sceneAdapter, &ICanvasSceneAdapter::overlayRedrawRequested, this, &RhiCanvasSurface::requestOverlayRedraw);
+        connect(m_sceneAdapter, &ICanvasSceneAdapter::cursorUpdateRequested, this, [this]() {
+            if (!m_panning && !m_spacePressed && m_sceneAdapter) {
+                setCursor(m_sceneAdapter->hoverCursor(m_transform.screenToCanvas(mapFromGlobal(QCursor::pos()))));
+            }
+        });
+        const QSize sz = m_sceneAdapter->canvasSize();
+        if (sz.isValid() && !sz.isEmpty()) {
+            setCanvasSize(sz);
+        } else {
+            m_transform.setCanvasSize(QSize());
+            requestRedraw();
+            emit viewChanged();
+        }
+    } else {
         requestRedraw();
     }
 }
@@ -258,6 +294,10 @@ void RhiCanvasSurface::render(QRhiCommandBuffer* cb)
                 overlayPainter.scale(dpr, dpr);
                 tool->paintOverlay(overlayPainter, m_toolManager->context());
             }
+        } else if (m_sceneAdapter) {
+            QPainter overlayPainter(&m_frameBuffer);
+            overlayPainter.scale(dpr, dpr);
+            m_sceneAdapter->paintOverlay(overlayPainter, m_transform);
         }
         m_overlayDirty = false;
     }
@@ -356,6 +396,10 @@ void RhiCanvasSurface::mousePressEvent(QMouseEvent* event)
             tool->onPointerPress(m_toolManager->context(), canvasPos, event->button(), event->modifiers());
             requestOverlayRedraw();
         }
+    } else if (m_sceneAdapter) {
+        const QPointF canvasPos = m_transform.screenToCanvas(event->position());
+        m_sceneAdapter->onPointerPress(canvasPos, event->button(), event->modifiers());
+        requestOverlayRedraw();
     }
     QRhiWidget::mousePressEvent(event);
 }
@@ -398,6 +442,15 @@ void RhiCanvasSurface::mouseMoveEvent(QMouseEvent* event)
                 requestOverlayRedraw();
             }
         }
+    } else if (m_sceneAdapter) {
+        const QPointF canvasPos = m_transform.screenToCanvas(event->position());
+        if (!m_spacePressed) {
+            setCursor(m_sceneAdapter->hoverCursor(canvasPos));
+        }
+        m_sceneAdapter->onPointerMove(canvasPos, event->buttons(), event->modifiers());
+        if (event->buttons() != Qt::NoButton) {
+            requestOverlayRedraw();
+        }
     }
     QRhiWidget::mouseMoveEvent(event);
 }
@@ -416,6 +469,12 @@ void RhiCanvasSurface::mouseDoubleClickEvent(QMouseEvent* event)
             event->accept();
             return;
         }
+    } else if (m_sceneAdapter) {
+        const QPointF canvasPos = m_transform.screenToCanvas(event->position());
+        m_sceneAdapter->onDoubleClick(canvasPos, event->button());
+        requestOverlayRedraw();
+        event->accept();
+        return;
     }
     QRhiWidget::mouseDoubleClickEvent(event);
 }
@@ -453,6 +512,10 @@ void RhiCanvasSurface::mouseReleaseEvent(QMouseEvent* event)
             tool->onPointerRelease(m_toolManager->context(), canvasPos, event->button(), event->modifiers());
             requestOverlayRedraw();
         }
+    } else if (m_sceneAdapter) {
+        const QPointF canvasPos = m_transform.screenToCanvas(event->position());
+        m_sceneAdapter->onPointerRelease(canvasPos, event->button(), event->modifiers());
+        requestOverlayRedraw();
     }
     QRhiWidget::mouseReleaseEvent(event);
 }
@@ -478,6 +541,10 @@ void RhiCanvasSurface::keyPressEvent(QKeyEvent* event)
                 return;
             }
         }
+    } else if (m_sceneAdapter && m_sceneAdapter->onKeyPress(event->key(), event->modifiers())) {
+        requestOverlayRedraw();
+        event->accept();
+        return;
     }
     if ((event->key() == Qt::Key_Delete || event->key() == Qt::Key_Backspace)
         && m_document && !m_document->selection()->isEmpty()) {
@@ -520,6 +587,23 @@ void RhiCanvasSurface::renderBaseSceneToImage(QImage& target) const
     QPainter painter(&target);
     painter.setRenderHint(QPainter::Antialiasing, false);
 
+    const QSize activeCanvasSize = m_sceneAdapter
+        ? m_sceneAdapter->canvasSize()
+        : (m_document ? m_document->canvasSize() : m_transform.canvasSize());
+    if (!activeCanvasSize.isValid() || activeCanvasSize.isEmpty()) {
+        if (m_sceneAdapter) {
+            const QString hint = m_sceneAdapter->emptyPlaceholderText();
+            if (!hint.isEmpty()) {
+                QFont f = painter.font();
+                f.setPointSizeF(std::max(11.0, 12.0 * dpr));
+                painter.setFont(f);
+                painter.setPen(QColor(0x88, 0x88, 0x88));
+                painter.drawText(target.rect(), Qt::AlignCenter, hint);
+            }
+        }
+        return;
+    }
+
     const QRectF logicalCanvasRect = m_transform.canvasRectInScreen();
     const QRectF physCanvasRect(
         logicalCanvasRect.left() * dpr,
@@ -545,38 +629,35 @@ void RhiCanvasSurface::renderBaseSceneToImage(QImage& target) const
     painter.fillRect(physCanvasRect, checkerBrush);
 
     // 按需仅合成当前屏幕可见区域对应的 Mipmap 层级（1GB 大图仅处理 1~2MP 屏幕像素，毫秒级响应）
-    if (m_document && m_document->hasVisibleContent()) {
+    const bool hasContent = m_sceneAdapter
+        ? m_sceneAdapter->hasVisibleContent()
+        : (m_document && m_document->hasVisibleContent());
+    if (hasContent) {
         const QRectF visibleDst = physCanvasRect.intersected(QRectF(0.0, 0.0, target.width(), target.height()));
         if (!visibleDst.isEmpty() && physCanvasRect.width() > 0.0 && physCanvasRect.height() > 0.0) {
-            const QSize canvasSize = m_document->canvasSize();
             const double u0 = (visibleDst.left() - physCanvasRect.left()) / physCanvasRect.width();
             const double v0 = (visibleDst.top() - physCanvasRect.top()) / physCanvasRect.height();
             const double u1 = (visibleDst.right() - physCanvasRect.left()) / physCanvasRect.width();
             const double v1 = (visibleDst.bottom() - physCanvasRect.top()) / physCanvasRect.height();
 
-            const int cLeft = std::clamp(static_cast<int>(std::floor(u0 * canvasSize.width())), 0, canvasSize.width() - 1);
-            const int cTop = std::clamp(static_cast<int>(std::floor(v0 * canvasSize.height())), 0, canvasSize.height() - 1);
-            const int cRight = std::clamp(static_cast<int>(std::ceil(u1 * canvasSize.width())) - 1, cLeft, canvasSize.width() - 1);
-            const int cBottom = std::clamp(static_cast<int>(std::ceil(v1 * canvasSize.height())) - 1, cTop, canvasSize.height() - 1);
+            const int cLeft = std::clamp(static_cast<int>(std::floor(u0 * activeCanvasSize.width())), 0, activeCanvasSize.width() - 1);
+            const int cTop = std::clamp(static_cast<int>(std::floor(v0 * activeCanvasSize.height())), 0, activeCanvasSize.height() - 1);
+            const int cRight = std::clamp(static_cast<int>(std::ceil(u1 * activeCanvasSize.width())) - 1, cLeft, activeCanvasSize.width() - 1);
+            const int cBottom = std::clamp(static_cast<int>(std::ceil(v1 * activeCanvasSize.height())) - 1, cTop, activeCanvasSize.height() - 1);
 
             const double displayScale = m_transform.zoom() * dpr;
-            const doc::CompositeBuffer comp = m_document->projection()->compositeViewportRegion(
-                *m_document,
-                displayScale,
-                QRect(QPoint(cLeft, cTop), QPoint(cRight, cBottom)));
+            const QRect visCanvasRect(QPoint(cLeft, cTop), QPoint(cRight, cBottom));
 
-            if (!comp.isEmpty() && comp.levelFullSize.width() > 0 && comp.levelFullSize.height() > 0) {
-                const QImage compImage(
-                    comp.pixels.data(),
-                    comp.width(),
-                    comp.height(),
-                    comp.bytesPerLine(),
-                    QImage::Format_RGBA8888_Premultiplied);
-
-                const double lu0 = static_cast<double>(comp.levelRect.left()) / comp.levelFullSize.width();
-                const double lv0 = static_cast<double>(comp.levelRect.top()) / comp.levelFullSize.height();
-                const double lu1 = static_cast<double>(comp.levelRect.right() + 1) / comp.levelFullSize.width();
-                const double lv1 = static_cast<double>(comp.levelRect.bottom() + 1) / comp.levelFullSize.height();
+            auto drawCompositeFrame = [&](const std::uint8_t* pixels, int w, int h, int stride,
+                                          const QRect& lvlRect, const QSize& lvlFullSize) {
+                if (!pixels || w <= 0 || h <= 0 || lvlFullSize.width() <= 0 || lvlFullSize.height() <= 0) {
+                    return;
+                }
+                const QImage compImage(pixels, w, h, stride, QImage::Format_RGBA8888_Premultiplied);
+                const double lu0 = static_cast<double>(lvlRect.left()) / lvlFullSize.width();
+                const double lv0 = static_cast<double>(lvlRect.top()) / lvlFullSize.height();
+                const double lu1 = static_cast<double>(lvlRect.right() + 1) / lvlFullSize.width();
+                const double lv1 = static_cast<double>(lvlRect.bottom() + 1) / lvlFullSize.height();
 
                 const QRectF dstRect(
                     physCanvasRect.left() + lu0 * physCanvasRect.width(),
@@ -584,9 +665,35 @@ void RhiCanvasSurface::renderBaseSceneToImage(QImage& target) const
                     (lu1 - lu0) * physCanvasRect.width(),
                     (lv1 - lv0) * physCanvasRect.height());
 
-                // 高倍率放大 (>=200%) 关闭插值以清晰查看像素网格，缩小/常规缩放开启高质量平滑过滤
                 painter.setRenderHint(QPainter::SmoothPixmapTransform, displayScale < 2.0);
                 painter.drawImage(dstRect, compImage);
+            };
+
+            if (m_sceneAdapter) {
+                const CanvasViewportTileFrame frame = m_sceneAdapter->compositeViewportRegion(displayScale, visCanvasRect);
+                if (!frame.isEmpty()) {
+                    drawCompositeFrame(
+                        frame.pixels.data(),
+                        frame.width(),
+                        frame.height(),
+                        frame.bytesPerLine(),
+                        frame.levelRect,
+                        frame.levelFullSize);
+                }
+            } else if (m_document) {
+                const doc::CompositeBuffer comp = m_document->projection()->compositeViewportRegion(
+                    *m_document,
+                    displayScale,
+                    visCanvasRect);
+                if (!comp.isEmpty()) {
+                    drawCompositeFrame(
+                        comp.pixels.data(),
+                        comp.width(),
+                        comp.height(),
+                        comp.bytesPerLine(),
+                        comp.levelRect,
+                        comp.levelFullSize);
+                }
             }
         }
     }

@@ -474,17 +474,26 @@ void PropertyInspectorPanel::setAiRestoreTool(AiRestoreTool* aiTool)
     syncAiRestoreFieldsFromTool();
 }
 
-void PropertyInspectorPanel::setAiConfigSummary(const QString& modelName, bool hasApiKey)
+void PropertyInspectorPanel::setAiConfigSummary(
+    const QString& promptModelName,
+    const QString& restoreModelName,
+    bool hasApiKey)
 {
     if (!m_aiModelStatusLabel) {
         return;
     }
-    const QString shownModel = modelName.trimmed().isEmpty() ? QStringLiteral("qwen-image-3.0-pro") : modelName.trimmed();
+    const QString shownPromptModel = promptModelName.trimmed().isEmpty()
+        ? QStringLiteral("doubao-seed-2-1-pro-260915")
+        : promptModelName.trimmed();
+    const QString shownRestoreModel = restoreModelName.trimmed().isEmpty()
+        ? QStringLiteral("doubao-seedream-5-5-261028")
+        : restoreModelName.trimmed();
     const QString keyBadge = hasApiKey
         ? QStringLiteral("<span style='color:#8FD694;'>已配置</span>")
         : QStringLiteral("<span style='color:#E8A860;'>未配置</span>");
     m_aiModelStatusLabel->setText(
-        QStringLiteral("模型：%1<br/>API Key：%2").arg(shownModel.toHtmlEscaped(), keyBadge));
+        QStringLiteral("提示词 VL：%1<br/>修复模型：%2<br/>API Key：%3")
+            .arg(shownPromptModel.toHtmlEscaped(), shownRestoreModel.toHtmlEscaped(), keyBadge));
 }
 
 void PropertyInspectorPanel::setAiBusyState(bool busy, int progressPercent, const QString& statusText)
@@ -1507,7 +1516,8 @@ QWidget* PropertyInspectorPanel::createAiRestorePage()
 
     // 当前模型与 API Key 状态卡片 + 快捷配置入口
     m_aiModelStatusLabel = new QLabel(
-        QStringLiteral("模型：qwen-image-3.0-pro<br/>API Key：<span style='color:#E8A860;'>未配置</span>"), page);
+        QStringLiteral("提示词 VL：doubao-seed-2-1-pro-260915<br/>修复模型：doubao-seedream-5-5-261028<br/>API Key：<span style='color:#E8A860;'>未配置</span>"),
+        page);
     m_aiModelStatusLabel->setObjectName(QStringLiteral("aiModelStatusLabel"));
     m_aiModelStatusLabel->setTextFormat(Qt::RichText);
     m_aiModelStatusLabel->setWordWrap(true);
@@ -1520,7 +1530,7 @@ QWidget* PropertyInspectorPanel::createAiRestorePage()
     auto* settingsBtn = new QPushButton(QStringLiteral("AI 配置..."), page);
     settingsBtn->setObjectName(QStringLiteral("aiOpenSettingsButton"));
     settingsBtn->setProperty("role", QStringLiteral("inspectorSecondary"));
-    settingsBtn->setToolTip(QStringLiteral("打开 AI 配置窗口设置 qwen-image-3.0-pro API Key 与接口地址"));
+    settingsBtn->setToolTip(QStringLiteral("打开 AI 配置窗口设置火山方舟 API Key 与 Seed / Seedream 模型"));
     settingsBtn->setCursor(Qt::PointingHandCursor);
     connect(settingsBtn, &QPushButton::clicked, this, &PropertyInspectorPanel::aiSettingsRequested);
     layout->addWidget(settingsBtn);
@@ -1595,8 +1605,8 @@ QWidget* PropertyInspectorPanel::createAiRestorePage()
     promptLabel->setStyleSheet(QStringLiteral("color: #CCCCCC; font-size: 12px;"));
     m_aiPromptEdit = new QLineEdit(page);
     m_aiPromptEdit->setObjectName(QStringLiteral("aiPromptEdit"));
-    m_aiPromptEdit->setPlaceholderText(QStringLiteral("将图片中的残缺、破损的部分进行修复"));
-    m_aiPromptEdit->setToolTip(QStringLiteral("留空时默认使用「将图片中的残缺、破损的部分进行修复」"));
+    m_aiPromptEdit->setPlaceholderText(QStringLiteral("手动提示词（留空将先由 VL 分析原图生成）"));
+    m_aiPromptEdit->setToolTip(QStringLiteral("留空时先调用 VL 模型分析原图生成修复指令，再执行修复；手动填写则直接修复"));
     layout->addWidget(promptLabel);
     layout->addWidget(m_aiPromptEdit);
 

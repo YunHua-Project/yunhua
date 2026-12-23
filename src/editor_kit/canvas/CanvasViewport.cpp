@@ -1,6 +1,7 @@
 #include "editor_kit/canvas/CanvasViewport.h"
 
 #include "document/Document.h"
+#include "editor_kit/canvas/ICanvasSceneAdapter.h"
 #include "editor_kit/canvas/RhiCanvasSurface.h"
 #include "editor_kit/canvas/ViewportHudWidget.h"
 
@@ -47,6 +48,10 @@ CanvasViewport::CanvasViewport(QWidget* parent)
 
 void CanvasViewport::setDocument(doc::Document* document)
 {
+    if (m_sceneAdapter) {
+        disconnect(m_sceneAdapter, nullptr, this, nullptr);
+        m_sceneAdapter = nullptr;
+    }
     if (m_document == document) {
         return;
     }
@@ -68,6 +73,28 @@ void CanvasViewport::setDocument(doc::Document* document)
         });
         connect(m_document, &doc::Document::activeSelectionChanged, this, [this](const QUuid&, const QUuid&) {
             m_surface->requestOverlayRedraw();
+        });
+    }
+    syncHud();
+}
+
+void CanvasViewport::setSceneAdapter(ICanvasSceneAdapter* adapter)
+{
+    if (m_document) {
+        disconnect(m_document, nullptr, this, nullptr);
+        m_document = nullptr;
+    }
+    if (m_sceneAdapter == adapter) {
+        return;
+    }
+    if (m_sceneAdapter) {
+        disconnect(m_sceneAdapter, nullptr, this, nullptr);
+    }
+    m_sceneAdapter = adapter;
+    m_surface->setSceneAdapter(m_sceneAdapter);
+    if (m_sceneAdapter) {
+        connect(m_sceneAdapter, &ICanvasSceneAdapter::canvasSizeChanged, this, [this](const QSize&) {
+            syncHud();
         });
     }
     syncHud();
@@ -133,7 +160,8 @@ void CanvasViewport::dragEnterEvent(QDragEnterEvent* event)
                 if (ext == QStringLiteral("png") || ext == QStringLiteral("jpg")
                     || ext == QStringLiteral("jpeg") || ext == QStringLiteral("bmp")
                     || ext == QStringLiteral("tif") || ext == QStringLiteral("tiff")
-                    || ext == QStringLiteral("webp")) {
+                    || ext == QStringLiteral("webp") || ext == QStringLiteral("yhproj")
+                    || ext == QStringLiteral("yhbook")) {
                     event->acceptProposedAction();
                     return;
                 }
@@ -146,12 +174,17 @@ void CanvasViewport::dragEnterEvent(QDragEnterEvent* event)
 void CanvasViewport::dropEvent(QDropEvent* event)
 {
     if (event->mimeData() && event->mimeData()->hasUrls()) {
+        QStringList localFiles;
         for (const QUrl& url : event->mimeData()->urls()) {
             if (url.isLocalFile()) {
-                event->acceptProposedAction();
-                emit imageFileDropped(url.toLocalFile());
-                return;
+                localFiles.append(url.toLocalFile());
             }
+        }
+        if (!localFiles.isEmpty()) {
+            event->acceptProposedAction();
+            emit imageFilesDropped(localFiles);
+            emit imageFileDropped(localFiles.first());
+            return;
         }
     }
     event->ignore();

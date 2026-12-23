@@ -60,7 +60,7 @@ public:
     void setAiRestoreTool(AiRestoreTool* aiTool);
     void setAutoColorTool(AutoColorTool* autoColorTool);
 
-    void setAiConfigSummary(const QString& modelName, bool hasApiKey);
+    void setAiConfigSummary(const QString& promptModelName, const QString& restoreModelName, bool hasApiKey);
     void setAiBusyState(bool busy, int progressPercent = 0, const QString& statusText = {});
     void setAiStatusMessage(const QString& message, bool isError = false);
 

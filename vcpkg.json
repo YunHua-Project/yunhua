@@ -4,6 +4,7 @@
   "description": "Yunhua - High-performance Qt 6 Ancient Book and Painting Restoration Studio",
   "dependencies": [
     "tiff",
+    "onnxruntime",
     {
       "name": "opencv4",
       "default-features": false,

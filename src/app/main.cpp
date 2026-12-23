@@ -1,6 +1,7 @@
 #include "app/AppShellWindow.h"
 #include "core/WorkspaceId.h"
 #include "editor_kit/tools/ToolManager.h"
+#include "modules/ancient_book_restore/AncientBookRestoreWorkspace.h"
 #include "modules/painting_restore/PaintingRestoreWorkspace.h"
 
 #include <QApplication>
@@ -57,14 +58,28 @@ int main(int argc, char* argv[])
     const QString imagePath = parser.value(imageOpt).trimmed();
     const QString target = parser.value(workspaceOpt).trimmed().toLower();
     if (!projectPath.isEmpty()) {
-        window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
-        window.paintingWorkspace()->openProjectFile(projectPath);
-    } else if (!imagePath.isEmpty()) {
-        window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
-        if (QFileInfo(imagePath).suffix().compare(QStringLiteral("yhproj"), Qt::CaseInsensitive) == 0) {
-            window.paintingWorkspace()->openProjectFile(imagePath);
+        if (QFileInfo(projectPath).suffix().compare(QStringLiteral("yhbook"), Qt::CaseInsensitive) == 0) {
+            window.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+            window.ancientBookWorkspace()->openBookProjectFile(projectPath);
         } else {
-            window.paintingWorkspace()->openImageFile(imagePath);
+            window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+            window.paintingWorkspace()->openProjectFile(projectPath);
+        }
+    } else if (!imagePath.isEmpty()) {
+        const QString ext = QFileInfo(imagePath).suffix().toLower();
+        if (ext == QStringLiteral("yhbook")) {
+            window.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+            window.ancientBookWorkspace()->openBookProjectFile(imagePath);
+        } else if (target == QStringLiteral("ancient_book")) {
+            window.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+            window.ancientBookWorkspace()->openImageFiles({imagePath});
+        } else {
+            window.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+            if (ext == QStringLiteral("yhproj")) {
+                window.paintingWorkspace()->openProjectFile(imagePath);
+            } else {
+                window.paintingWorkspace()->openImageFile(imagePath);
+            }
         }
     } else if (target == QStringLiteral("painting")) {
         window.navigateTo(yh::core::WorkspaceId::PaintingRestore);

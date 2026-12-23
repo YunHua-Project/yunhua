@@ -1,5 +1,7 @@
 #include "ai/OnlineApiRestorationProvider.h"
+#include "ai/OnlineApiRestorePromptProvider.h"
 #include "app/AppShellWindow.h"
+#include "book/BookDocument.h"
 #include "core/AppSettings.h"
 #include "document/Document.h"
 #include "editor_kit/ColorService.h"
@@ -24,6 +26,12 @@
 #include "editor_kit/widgets/PropertyInspectorPanel.h"
 #include "editor_kit/widgets/ReferenceColorCardDialog.h"
 #include "io/ImageCodecService.h"
+#include "modules/ancient_book_restore/AncientBookRestoreWorkspace.h"
+#include "modules/ancient_book_restore/BookBindingDialog.h"
+#include "modules/ancient_book_restore/BookCalligraphyDialog.h"
+#include "modules/ancient_book_restore/BookInspectorPanel.h"
+#include "modules/ancient_book_restore/BookPageStripWidget.h"
+#include "modules/ancient_book_restore/BookSceneAdapter.h"
 #include "modules/home/HomeWorkspace.h"
 #include "modules/painting_restore/PaintingRestoreWorkspace.h"
 
@@ -33,6 +41,8 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QDoubleSpinBox>
+#include <QFile>
+#include <QFontDatabase>
 #include <QHostAddress>
 #include <QImage>
 #include <QJsonArray>
@@ -43,6 +53,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenuBar>
+#include <QPainter>
 #include <QPushButton>
 #include <QRadioButton>
 #include <QScrollArea>
@@ -75,12 +86,16 @@ private slots:
     void colorRangeDialogAndMenuUiWorkflow();
     void cloneStampToolSourceAlignedShortcutsAndUiWorkflow();
     void spotHealingToolModesShortcutsAndUiWorkflow();
-    void aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow();
+    void aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusionWorkflow();
     void autoColorCalibrationToolUiWorkflow();
     void colorGradingToolRenamedPanelWidgetsAndBakeUiWorkflow();
     void projectSaveSaveAsAndReopenUiWorkflow();
     void exportImageDialogAndWorkspaceWorkflow();
     void layerExtractionToolInspectorAndActiveGroupUiWorkflow();
+    void ancientBookStageAWorkspaceMultiPageExclusiveAndProjectWorkflow();
+    void ancientBookRectifyAndTextLayoutUiWorkflow();
+    void ancientBookBindingDialogSixStylesPreviewExportAndAddPageWorkflow();
+    void ancientBookCalligraphyRecognitionStructuredPopupAndRetryWorkflow();
 };
 
 void TestAppWorkspaces::homeWorkspaceLayoutAndTexts()
@@ -1060,13 +1075,22 @@ void TestAppWorkspaces::spotHealingToolModesShortcutsAndUiWorkflow()
     QCOMPARE(basePx[0], static_cast<std::uint8_t>(20));
 }
 
-void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow()
+void TestAppWorkspaces::aiAutoRestoreSeedVlAndSeedreamBrushMaskHttpAndLayerFusionWorkflow()
 {
-    // 校验默认配置已指向阿里云百炼 qwen-image-3.0-pro
-    QCOMPARE(yh::core::AppSettingsData::defaultAiModelName(), QStringLiteral("qwen-image-3.0-pro"));
-    QVERIFY(yh::core::AppSettingsData::defaultAiApiEndpoint().contains(QStringLiteral("multimodal-generation/generation")));
+    // 校验书画修复默认配置已全部指向火山方舟 Seed VL + Seedream 5.5
+    QCOMPARE(yh::core::AppSettingsData::defaultAiPromptModelName(), QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(
+        yh::core::AppSettingsData::defaultAiPromptApiEndpoint(),
+        QStringLiteral("https://ark.cn-beijing.volces.com/api/v3/chat/completions"));
+    QCOMPARE(yh::core::AppSettingsData::defaultAiModelName(), QStringLiteral("doubao-seedream-5-5-261028"));
+    QCOMPARE(
+        yh::core::AppSettingsData::defaultAiApiEndpoint(),
+        QStringLiteral("https://ark.cn-beijing.volces.com/api/v3/images/generations"));
 
-    // 启动本地轻量 HTTP Mock 服务器模拟 DashScope qwen-image-3.0-pro 两段式协议（POST 生成 URL -> GET 下载修复图）
+    // 启动本地轻量 HTTP Mock 服务器模拟火山方舟两阶段修复链路：
+    // 1. POST /api/v3/chat/completions：豆包 Seed VL 结合原图 ROI 生成中文修复指令
+    // 2. POST /api/v3/images/generations：豆包 Seedream 5.5 根据指令与原图 ROI 生成修复结果 URL
+    // 3. GET /result.png：下载修复后的 PNG 图像
     QTcpServer mockServer;
     QVERIFY(mockServer.listen(QHostAddress::LocalHost, 0));
     const quint16 port = mockServer.serverPort();
@@ -1081,6 +1105,17 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
         repaired.save(&buf, "PNG");
     }
 
+    const QString mockVlPrompt = QStringLiteral(
+        "以图1为原图基准，仅对图2红色涂抹标记对应的局部破损区域进行精准修复，图1其余所有未标记区域必须严格保持像素级完全一致。"
+        "彻底补全红色标记区域内被深黑色污点遮挡的暖黄色古画绢面底色，完全延续图1紧邻区域的绢本经纬织纹、矿物颜料颗粒与年代旧感，做到新旧无痕自然衔接。");
+
+    int vlCount = 0;
+    QString capturedVlAuth;
+    QString capturedVlModel;
+    QString capturedVlSystem;
+    int capturedVlImageCount = 0;
+    QString capturedVlUserText;
+
     int postCount = 0;
     int getCount = 0;
     QString capturedAuth;
@@ -1089,7 +1124,7 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
     QObject::connect(&mockServer, &QTcpServer::newConnection, &mockServer, [&]() {
         while (QTcpSocket* sock = mockServer.nextPendingConnection()) {
             auto buffer = std::make_shared<QByteArray>();
-            QObject::connect(sock, &QTcpSocket::readyRead, sock, [sock, buffer, port, &mockRepairedPng, &postCount, &getCount, &capturedAuth, &capturedPostJson]() {
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buffer]() {
                 buffer->append(sock->readAll());
                 const int headerEnd = buffer->indexOf("\r\n\r\n");
                 if (headerEnd < 0) {
@@ -1116,14 +1151,64 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
                     return;
                 }
 
-                if (requestLine.startsWith("POST ")) {
+                if (requestLine.startsWith("POST ") && requestLine.contains("/chat/completions")) {
+                    ++vlCount;
+                    capturedVlAuth = authHeader;
+                    const QJsonObject reqObj = QJsonDocument::fromJson(bodyPart.left(contentLength)).object();
+                    capturedVlModel = reqObj.value(QStringLiteral("model")).toString();
+                    capturedVlSystem.clear();
+                    capturedVlImageCount = 0;
+                    capturedVlUserText.clear();
+                    const QJsonArray msgs = reqObj.value(QStringLiteral("messages")).toArray();
+                    for (const QJsonValue& mv : msgs) {
+                        const QJsonObject mObj = mv.toObject();
+                        const QString role = mObj.value(QStringLiteral("role")).toString();
+                        if (role == QStringLiteral("system")) {
+                            capturedVlSystem = mObj.value(QStringLiteral("content")).toString();
+                        } else if (role == QStringLiteral("user")) {
+                            const QJsonArray content = mObj.value(QStringLiteral("content")).toArray();
+                            for (const QJsonValue& cv : content) {
+                                const QJsonObject cObj = cv.toObject();
+                                const QString imgUrl = cObj
+                                                           .value(QStringLiteral("image_url")).toObject()
+                                                           .value(QStringLiteral("url")).toString();
+                                if (imgUrl.startsWith(QStringLiteral("data:image/")) && imgUrl.size() > 128) {
+                                    ++capturedVlImageCount;
+                                }
+                                const QString txt = cObj.value(QStringLiteral("text")).toString();
+                                if (!txt.isEmpty()) {
+                                    capturedVlUserText = txt;
+                                }
+                            }
+                        }
+                    }
+
+                    QJsonObject respMsg;
+                    respMsg[QStringLiteral("role")] = QStringLiteral("assistant");
+                    respMsg[QStringLiteral("content")] = QStringLiteral("<think>分析画面中央深色污渍</think>\n```text\n%1\n```")
+                                                             .arg(mockVlPrompt);
+                    QJsonObject respChoice;
+                    respChoice[QStringLiteral("message")] = respMsg;
+                    QJsonObject respRoot;
+                    respRoot[QStringLiteral("id")] = QStringLiteral("req-painting-vl-1");
+                    respRoot[QStringLiteral("choices")] = QJsonArray{respChoice};
+                    const QByteArray jsonResp = QJsonDocument(respRoot).toJson(QJsonDocument::Compact);
+                    const QByteArray httpResp =
+                        "HTTP/1.1 200 OK\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Content-Length: " + QByteArray::number(jsonResp.size()) + "\r\n"
+                        "Connection: close\r\n\r\n" + jsonResp;
+                    sock->write(httpResp);
+                    sock->flush();
+                    sock->disconnectFromHost();
+                } else if (requestLine.startsWith("POST ") && requestLine.contains("/images/generations")) {
                     ++postCount;
                     capturedAuth = authHeader;
                     capturedPostJson = QJsonDocument::fromJson(bodyPart.left(contentLength)).object();
 
                     const QString resultUrl = QStringLiteral("http://127.0.0.1:%1/result.png").arg(port);
                     const QByteArray jsonResp = QStringLiteral(
-                        R"({"output":{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":[{"image":"%1"}]}}]},"request_id":"req-mock-qwen3"})")
+                        R"({"model":"doubao-seedream-5-5-261028","created":1766148917,"data":[{"url":"%1","size":"1152x912"}]})")
                         .arg(resultUrl)
                         .toUtf8();
                     const QByteArray httpResp =
@@ -1165,7 +1250,7 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
     QVERIFY(prefAct != nullptr);
     QCOMPARE(prefAct->text(), QStringLiteral("AI 配置"));
 
-    // 校验自动扩大上下文 ROI 算法（中心小涂抹与贴边涂抹均自动保留丰富周边细节）
+    // 校验自适应上下文 ROI 算法（涵盖小涂抹、贴边涂抹与 1GB 超大图 1:1 / 3K 策略）
     const QRect centerRoi = yh::editor::AiRestoreTool::computeExpandedContextRoi(
         QRect(980, 730, 40, 40), QSize(2000, 1500));
     QVERIFY(centerRoi.width() >= 520 && centerRoi.height() >= 520);
@@ -1176,11 +1261,32 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
     QCOMPARE(cornerRoi.topLeft(), QPoint(0, 0));
     QVERIFY(cornerRoi.contains(QRect(10, 10, 40, 40)));
 
-    // 将在线提供者指向本地 Mock DashScope 服务（不污染用户注册表设置）
+    // 1GB 超大图（15000x20000）中等与大范围涂抹均保持 1:1 原生分辨率（1K..3K）且宽高对齐 16 倍数
+    const QRect largeCanvasMedRoi = yh::editor::AiRestoreTool::computeExpandedContextRoi(
+        QRect(4000, 5000, 300, 400), QSize(15000, 20000));
+    QVERIFY(largeCanvasMedRoi.contains(QRect(4000, 5000, 300, 400)));
+    QVERIFY(static_cast<std::int64_t>(largeCanvasMedRoi.width()) * largeCanvasMedRoi.height() >= 921600LL);
+    QCOMPARE(largeCanvasMedRoi.width() % 16, 0);
+    QCOMPARE(largeCanvasMedRoi.height() % 16, 0);
+
+    const QRect largeCanvasBigRoi = yh::editor::AiRestoreTool::computeExpandedContextRoi(
+        QRect(4000, 5000, 1500, 1500), QSize(15000, 20000));
+    QVERIFY(largeCanvasBigRoi.contains(QRect(4000, 5000, 1500, 1500)));
+    QVERIFY(static_cast<std::int64_t>(largeCanvasBigRoi.width()) * largeCanvasBigRoi.height() <= 8294400LL);
+    QCOMPARE(largeCanvasBigRoi.width() % 16, 0);
+    QCOMPARE(largeCanvasBigRoi.height() % 16, 0);
+
+    // 将 VL 提示词与 Seedream 5.5 提供者均指向本地 Mock 火山方舟服务（不污染用户注册表设置）
+    painting->aiPromptProvider()->setConfig(yh::ai::AiRestorePromptConfig{
+        QStringLiteral("http://127.0.0.1:%1/api/v3/chat/completions").arg(port),
+        QStringLiteral("ark-test-painting-key"),
+        QStringLiteral("doubao-seed-2-1-pro-260915"),
+        15000
+    });
     painting->aiProvider()->setConfig(yh::ai::AiEndpointConfig{
-        QStringLiteral("http://127.0.0.1:%1/api/v1/services/aigc/multimodal-generation/generation").arg(port),
-        QStringLiteral("sk-test-qwen3-key"),
-        QStringLiteral("qwen-image-3.0-pro"),
+        QStringLiteral("http://127.0.0.1:%1/api/v3/images/generations").arg(port),
+        QStringLiteral("ark-test-painting-key"),
+        QStringLiteral("doubao-seedream-5-5-261028"),
         15000
     });
 
@@ -1237,7 +1343,7 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
                             .arg(outputCombo->parentWidget()->width())
                             .arg(outputCombo->parentWidget()->minimumSizeHint().width())));
 
-    // 2. 提示词留空时使用默认提示词，手动涂抹 (94, 80) -> (106, 80)，并仅发送单张扩边原图给大模型
+    // 2. 提示词留空时：手动涂抹 (94, 80) -> (106, 80)，先调用 VL 模型生成提示词，再交给 Seedream 5.5 修复
     brushSlider->setValue(30);
     promptEdit->clear();
     const yh::editor::ToolContext ctx = painting->toolManager()->context();
@@ -1246,28 +1352,45 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
     aiTool->onPointerRelease(ctx, QPointF(106, 80), Qt::LeftButton, Qt::NoModifier);
     QVERIFY(aiTool->hasMask());
 
-    // 点击「执行 AI 修复」-> 异步 POST 至 qwen-image-3.0-pro 并自动下载、无缝融合进新建图层
     runBtn->click();
-    QTRY_VERIFY_WITH_TIMEOUT(!painting->aiProvider()->isBusy() && doc->activeGroup()->children().size() == 2, 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(
+        !painting->aiPromptProvider()->isBusy()
+            && !painting->aiProvider()->isBusy()
+            && doc->activeGroup()->children().size() == 2,
+        5000);
 
-    // 严格核验：仅发送 1 张图 + 默认提示词「将图片中的残缺、破损的部分进行修复」
+    // 严格核验阶段 1（书画局部精修 VL 双图提示词生成：图1干净原画 + 图2红色涂抹标记图 + 归一化坐标）
+    QCOMPARE(vlCount, 1);
+    QCOMPARE(capturedVlAuth, QStringLiteral("Bearer ark-test-painting-key"));
+    QCOMPARE(capturedVlModel, QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(capturedVlSystem, yh::ai::OnlineApiRestorePromptProvider::localInpaintSystemPrompt());
+    QVERIFY(capturedVlSystem.contains(QStringLiteral("以图1为原图基准")));
+    QVERIFY(capturedVlSystem.contains(QStringLiteral("绝对禁止出现")));
+    QCOMPARE(capturedVlImageCount, 2);
+    QVERIFY(capturedVlUserText.contains(QStringLiteral("图1")));
+    QVERIFY(capturedVlUserText.contains(QStringLiteral("图2")));
+    QVERIFY(capturedVlUserText.contains(QStringLiteral("[")));
+
+    // 严格核验阶段 2（Seedream 5.5 双图局部图像编辑：image 为 [干净原图, 红色标记图]）
     QCOMPARE(postCount, 1);
     QCOMPARE(getCount, 1);
-    QCOMPARE(capturedAuth, QStringLiteral("Bearer sk-test-qwen3-key"));
-    QCOMPARE(capturedPostJson.value(QStringLiteral("model")).toString(), QStringLiteral("qwen-image-3.0-pro"));
-    const QJsonArray sentContent = capturedPostJson
-        .value(QStringLiteral("input")).toObject()
-        .value(QStringLiteral("messages")).toArray().first().toObject()
-        .value(QStringLiteral("content")).toArray();
-    QCOMPARE(sentContent.size(), 2); // 仅单张扩边原图 ROI + 文本提示词
-    QVERIFY(sentContent[0].toObject().value(QStringLiteral("image")).toString().startsWith(QStringLiteral("data:image/png;base64,")));
-    QCOMPARE(sentContent[1].toObject().value(QStringLiteral("text")).toString(),
-             QStringLiteral("将图片中的残缺、破损的部分进行修复"));
+    QCOMPARE(capturedAuth, QStringLiteral("Bearer ark-test-painting-key"));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("model")).toString(), QStringLiteral("doubao-seedream-5-5-261028"));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("prompt")).toString(), mockVlPrompt);
+    const QJsonArray sentImages = capturedPostJson.value(QStringLiteral("image")).toArray();
+    QCOMPARE(sentImages.size(), 2);
+    QVERIFY(sentImages[0].toString().startsWith(QStringLiteral("data:image/png;base64,")));
+    QVERIFY(sentImages[1].toString().startsWith(QStringLiteral("data:image/png;base64,")));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("size")).toString(), QStringLiteral("1152x912"));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("output_format")).toString(), QStringLiteral("png"));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("response_format")).toString(), QStringLiteral("url"));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("watermark")).toBool(true), false);
+    QVERIFY(!capturedPostJson.contains(QStringLiteral("sequential_image_generation")));
 
     // 校验修复结果已自动融合进新建图层，底图未受破坏，且涂抹红框自动清空
     QVERIFY(!aiTool->hasMask());
     const auto* aiLayer = static_cast<const yh::doc::RasterLayer*>(doc->activeLayer().get());
-    QVERIFY(aiLayer->name().contains(QStringLiteral("qwen-image-3.0-pro")));
+    QVERIFY(aiLayer->name().contains(QStringLiteral("doubao-seedream-5-5-261028")));
     std::uint8_t topPx[4] = {}, topOut[4] = {}, basePx[4] = {};
     aiLayer->paintDeviceForRead()->readRect(QRect(100, 80, 1, 1), topPx, 4);
     aiLayer->paintDeviceForRead()->readRect(QRect(15, 15, 1, 1), topOut, 4);
@@ -1277,7 +1400,7 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
     QCOMPARE(topOut[3], static_cast<std::uint8_t>(0));
     QCOMPARE(basePx[0], static_cast<std::uint8_t>(20));
 
-    // 3. 撤销新图层后切换为「融合到当前图层」并填写自定义提示词，再次涂抹按 Enter 触发修复
+    // 3. 撤销新图层后切换为「融合到当前图层」并填写自定义提示词：应跳过 VL 步骤直接调用 Seedream 5.5
     doc->history()->undo();
     QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
     doc->setActiveLayer(doc->activeGroupId(), baseLayer->id());
@@ -1294,14 +1417,15 @@ void TestAppWorkspaces::aiAutoRestoreQwen3ProBrushMaskHttpAndLayerFusionWorkflow
     QKeyEvent enterEv(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
     QVERIFY(aiTool->onKeyPress(ctx, &enterEv));
 
-    QTRY_VERIFY_WITH_TIMEOUT(postCount == 2 && getCount == 2 && !painting->aiProvider()->isBusy(), 5000);
-    const QJsonArray sentContent2 = capturedPostJson
-        .value(QStringLiteral("input")).toObject()
-        .value(QStringLiteral("messages")).toArray().first().toObject()
-        .value(QStringLiteral("content")).toArray();
-    QCOMPARE(sentContent2.size(), 2);
-    QCOMPARE(sentContent2[1].toObject().value(QStringLiteral("text")).toString(),
-             QStringLiteral("修复画面中的虫洞和折痕"));
+    QTRY_VERIFY_WITH_TIMEOUT(
+        postCount == 2 && getCount == 2 && !painting->aiPromptProvider()->isBusy() && !painting->aiProvider()->isBusy(),
+        5000);
+    QCOMPARE(vlCount, 1); // 手动填写提示词时跳过 VL 步骤
+    const QString manualSentPrompt = capturedPostJson.value(QStringLiteral("prompt")).toString();
+    QVERIFY(manualSentPrompt.contains(QStringLiteral("修复画面中的虫洞和折痕")));
+    QVERIFY(manualSentPrompt.contains(QStringLiteral("图1")));
+    QVERIFY(manualSentPrompt.contains(QStringLiteral("图2")));
+    QCOMPARE(capturedPostJson.value(QStringLiteral("image")).toArray().size(), 2);
     QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(1));
 
     baseRaster->paintDeviceForRead()->readRect(QRect(100, 80, 1, 1), basePx, 4);
@@ -1918,6 +2042,848 @@ void TestAppWorkspaces::layerExtractionToolInspectorAndActiveGroupUiWorkflow()
     doc->history()->undo();
     QCoreApplication::processEvents();
     QCOMPARE(doc->activeGroup()->children().size(), beforeBatch);
+}
+
+void TestAppWorkspaces::ancientBookStageAWorkspaceMultiPageExclusiveAndProjectWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_book_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+
+    auto makeTestImg = [&](const QString& name, int w, int h, const QColor& color) -> QString {
+        const QString p = tempDir.filePath(name);
+        QImage img(w, h, QImage::Format_RGBA8888);
+        img.fill(color);
+        QString saveErr;
+        if (!yh::io::ImageCodecService::saveImage(img, p, 300.0, &saveErr)) {
+            return {};
+        }
+        return p;
+    };
+
+    const QString img1 = makeTestImg(QStringLiteral("第一叶.png"), 160, 120, QColor(200, 50, 50, 255));
+    const QString img2 = makeTestImg(QStringLiteral("第二叶.tif"), 200, 140, QColor(50, 180, 70, 255));
+    const QString img3 = makeTestImg(QStringLiteral("第三叶.jpg"), 180, 100, QColor(45, 95, 205, 255));
+    QVERIFY(!img1.isEmpty() && !img2.isEmpty() && !img3.isEmpty());
+    const QString proj1 = tempDir.filePath(QStringLiteral("宋刻本.yhbook"));
+    const QString proj2 = tempDir.filePath(QStringLiteral("宋刻本_另存.yhbook"));
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    QVERIFY(shell.menuBar()->isVisible());
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复"));
+
+    auto* bookWs = shell.ancientBookWorkspace();
+    QVERIFY(bookWs != nullptr);
+    auto* doc = bookWs->document();
+    auto* strip = bookWs->pageStrip();
+    auto* adapter = bookWs->sceneAdapter();
+
+    // 1. 校验右侧工具栏按钮与顶部菜单齐全
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("ancientBookReturnButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookSaveProjectButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookSaveAsButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookOpenImageButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookRectifyToolButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookTextDetectToolButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookBindingToolButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookCalligraphyToolButton")) != nullptr);
+    QVERIFY(bookWs->findChild<QPushButton*>(QStringLiteral("bookRestoreToolButton")) != nullptr);
+
+    // 2. 批量打开 3 张不同格式(PNG/TIF/JPG)、不同尺寸图片 -> 底部无组条按顺序显示 3 张卡片
+    QString err;
+    QVERIFY2(bookWs->openImageFiles({img1, img2, img3}, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 3);
+    QCOMPARE(strip->visibleCardCount(), 3);
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 *"));
+
+    // 3. 验证单页独占渲染：切到第 1 页仅显示红图 160x120，切到第 2 页仅显示绿图 200x140（绝不叠加！）
+    doc->setActivePageIndex(0);
+    QCoreApplication::processEvents();
+    QCOMPARE(adapter->canvasSize(), QSize(160, 120));
+    {
+        const auto f0 = adapter->compositeViewportRegion(1.0, QRect(0, 0, 160, 120));
+        QVERIFY(!f0.isEmpty());
+        QVERIFY(f0.pixels[0] > 180 && f0.pixels[1] < 70);
+    }
+
+    doc->setActivePageIndex(1);
+    QCoreApplication::processEvents();
+    QCOMPARE(adapter->canvasSize(), QSize(200, 140));
+    {
+        const auto f1 = adapter->compositeViewportRegion(1.0, QRect(0, 0, 200, 140));
+        QVERIFY(!f1.isEmpty());
+        QVERIFY(f1.pixels[1] > 160 && f1.pixels[0] < 70);
+    }
+
+    // 4. 删除当前页并撤销
+    auto* delBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookDeletePageButton"));
+    QVERIFY(delBtn && delBtn->isEnabled());
+    delBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 2);
+    QCOMPARE(strip->visibleCardCount(), 2);
+
+    doc->history()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 3);
+    QCOMPARE(strip->visibleCardCount(), 3);
+
+    // 5. 切换左侧装帧属性面板并调整常用形制为旋风装（同步持久化至 .yhbook）
+    bookWs->setActiveTool(yh::mod::BookToolId::Binding);
+    QCoreApplication::processEvents();
+    QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::Binding);
+    auto* styleCombo = bookWs->inspector()->findChild<QComboBox*>(QStringLiteral("bookBindingStyleCombo"));
+    QVERIFY(styleCombo != nullptr);
+    QCOMPARE(styleCombo->count(), 6);
+    styleCombo->setCurrentIndex(static_cast<int>(yh::book::BookBindingStyle::Whirlwind));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->bindingConfig().style, yh::book::BookBindingStyle::Whirlwind);
+
+    // 6. 保存 .yhbook 工程 -> 增量保存 -> 另存为 -> 清空并重新打开验证无损还原
+    yh::io::ProjectSaveStats st1{};
+    QVERIFY2(bookWs->saveBookProjectToFile(proj1, yh::io::SaveMode::FullCompact, &err, &st1), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 - 宋刻本.yhbook"));
+    QVERIFY(!doc->isModified());
+
+    QVERIFY2(bookWs->openImageFiles({img1}, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 - 宋刻本.yhbook *"));
+
+    yh::io::ProjectSaveStats stInc{};
+    QVERIFY2(bookWs->saveBookProjectToFile(proj1, yh::io::SaveMode::Auto, &err, &stInc), qPrintable(err));
+    QVERIFY(stInc.incremental);
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 - 宋刻本.yhbook"));
+
+    QVERIFY2(bookWs->saveBookProjectToFile(proj2, yh::io::SaveMode::FullCompact, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 - 宋刻本_另存.yhbook"));
+
+    doc->clearAllPages();
+    QCOMPARE(doc->pageCount(), 0);
+    QVERIFY2(bookWs->openBookProjectFile(proj2, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 4);
+    QCOMPARE(strip->visibleCardCount(), 4);
+    QCOMPARE(doc->bindingConfig().style, yh::book::BookBindingStyle::Whirlwind);
+    QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 - 宋刻本_另存.yhbook"));
+}
+
+void TestAppWorkspaces::ancientBookRectifyAndTextLayoutUiWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_rectify_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+
+    QString cjkFamily = QStringLiteral("SimSun");
+    for (const QString& fp : {
+             QStringLiteral("C:/Windows/Fonts/simkai.ttf"),
+             QStringLiteral("C:/Windows/Fonts/simhei.ttf"),
+             QStringLiteral("C:/Windows/Fonts/simfang.ttf")}) {
+        if (QFile::exists(fp)) {
+            const int fid = QFontDatabase::addApplicationFont(fp);
+            if (fid >= 0 && !QFontDatabase::applicationFontFamilies(fid).isEmpty()) {
+                cjkFamily = QFontDatabase::applicationFontFamilies(fid).first();
+                break;
+            }
+        }
+    }
+
+    // 构造竖排古籍页（同时用作 Flattener 歪斜页贴图与「文字识别」测试页）
+    QImage textPageImg(480, 560, QImage::Format_RGBA8888_Premultiplied);
+    textPageImg.fill(QColor(234, 222, 196));
+    {
+        QPainter p(&textPageImg);
+        p.setRenderHint(QPainter::Antialiasing, true);
+        p.setRenderHint(QPainter::TextAntialiasing, true);
+        p.setPen(QPen(QColor(34, 28, 22), 2.5));
+        p.drawRect(QRect(26, 34, 428, 492));
+        QFont f(cjkFamily);
+        f.setPixelSize(26);
+        p.setFont(f);
+        p.setPen(QColor(28, 22, 18));
+        const QStringList cols = {
+            QStringLiteral("永和九年岁在癸丑暮春"),
+            QStringLiteral("会于会稽山阴之兰亭修"),
+            QStringLiteral("群贤毕至少长咸集此地"),
+            QStringLiteral("茂林修竹又有清流激湍"),
+            QStringLiteral("引以为流觞曲水列坐其")
+        };
+        for (int c = 0; c < cols.size(); ++c) {
+            const int x = 380 - c * 74;
+            for (int r = 0; r < cols[c].size(); ++r) {
+                p.drawText(QRect(x, 56 + r * 42, 36, 36), Qt::AlignCenter, cols[c].mid(r, 1));
+            }
+        }
+    }
+    const QString textPagePath = tempDir.filePath(QStringLiteral("竖排兰亭.png"));
+
+    // 构造深色桌面上的透视歪斜古籍扫描图 (620x720) 供 devworld/flattener 端到端测试
+    QImage skewedImg(620, 720, QImage::Format_RGBA8888_Premultiplied);
+    skewedImg.fill(QColor(42, 34, 26));
+    {
+        QPainter p(&skewedImg);
+        p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+        QPolygonF srcPoly;
+        srcPoly << QPointF(0, 0) << QPointF(textPageImg.width(), 0)
+                << QPointF(textPageImg.width(), textPageImg.height()) << QPointF(0, textPageImg.height());
+        QPolygonF dstPoly;
+        dstPoly << QPointF(108, 88) << QPointF(510, 68) << QPointF(542, 646) << QPointF(84, 622);
+        QTransform tf;
+        QVERIFY(QTransform::quadToQuad(srcPoly, dstPoly, tf));
+        p.setTransform(tf);
+        p.drawImage(0, 0, textPageImg);
+    }
+    const QString skewedPath = tempDir.filePath(QStringLiteral("歪斜古籍.png"));
+
+    QString err;
+    QVERIFY2(yh::io::ImageCodecService::saveImage(skewedImg, skewedPath, 300.0, &err), qPrintable(err));
+    QVERIFY2(yh::io::ImageCodecService::saveImage(textPageImg, textPagePath, 300.0, &err), qPrintable(err));
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* bookWs = shell.ancientBookWorkspace();
+    auto* doc = bookWs->document();
+    QVERIFY2(bookWs->openImageFiles({skewedPath, textPagePath}, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 2);
+    QCOMPARE(doc->activePage()->pageSize(), QSize(620, 720));
+    QVERIFY(!doc->activePage()->rectifyState().applied);
+
+    // 校验 Flattener 属性面板选项控件（默认快速模式、白色标签、朝向关闭、锐化开启）
+    auto* qualityLabel = bookWs->inspector()->findChild<QLabel*>(QStringLiteral("bookRectifyQualityLabel"));
+    auto* qualityCombo = bookWs->inspector()->findChild<QComboBox*>(QStringLiteral("bookRectifyQualityCombo"));
+    auto* orientCheck = bookWs->inspector()->findChild<QCheckBox*>(QStringLiteral("bookRectifyOrientCheck"));
+    auto* sharpenCheck = bookWs->inspector()->findChild<QCheckBox*>(QStringLiteral("bookRectifySharpenCheck"));
+    auto* autoBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookRectifyAutoBtn"));
+    auto* resetBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookRectifyResetBtn"));
+    QVERIFY(qualityLabel && qualityCombo && orientCheck && sharpenCheck && autoBtn && resetBtn);
+    QCOMPARE(qualityCombo->currentData().toInt(), static_cast<int>(yh::algo::BookCorrectionQuality::Fast));
+    QCOMPARE(bookWs->inspector()->rectifyOptions().quality, yh::algo::BookCorrectionQuality::Fast);
+    QVERIFY(qualityLabel->styleSheet().contains(QStringLiteral("#FFFFFF"), Qt::CaseInsensitive));
+    QVERIFY(!orientCheck->isChecked());
+    QVERIFY(sharpenCheck->isChecked());
+
+    // 默认快速模式直接点击右侧「修正」按钮 -> 自动触发 devworld/flattener 展平
+    auto* rectifyToolBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookRectifyToolButton"));
+    QVERIFY(rectifyToolBtn != nullptr);
+    rectifyToolBtn->click();
+    QCoreApplication::processEvents();
+
+    QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::Rectify);
+    QVERIFY(doc->activePage()->rectifyState().applied);
+    QCOMPARE(doc->activePage()->rectifyState().statusCode, QStringLiteral("flattened"));
+    const QSize flattenedSz = doc->activePage()->pageSize();
+    QVERIFY(flattenedSz.width() > 200 && flattenedSz.height() > 250);
+    QVERIFY(flattenedSz.width() < 600 && flattenedSz.height() < 700);
+
+    // 2. 点击「恢复原始扫描图」-> 无损还原回 620x720，并支持 Ctrl+Z 撤销恢复
+    QVERIFY(resetBtn->isEnabled());
+    resetBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->activePage()->pageSize(), QSize(620, 720));
+    QVERIFY(!doc->activePage()->rectifyState().applied);
+
+    doc->history()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->activePage()->pageSize(), flattenedSz);
+    QVERIFY(doc->activePage()->rectifyState().applied);
+
+    // 3. 切到第 2 页「竖排兰亭」并点击右侧「文字识别」-> 自动识别古籍竖排并生成带编号文字框
+    doc->setActivePageIndex(1);
+    QCoreApplication::processEvents();
+
+    auto* textToolBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookTextDetectToolButton"));
+    QVERIFY(textToolBtn != nullptr);
+    textToolBtn->click();
+    QCoreApplication::processEvents();
+
+    QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::TextDetect);
+    const auto& layout = doc->activePage()->textLayoutState();
+    QCOMPARE(layout.detectedDirection, yh::book::TextReadingDirection::VerticalRtl);
+    QVERIFY2(layout.boxes.size() >= 4,
+             qPrintable(QStringLiteral("Expected >=4 vertical boxes, got %1").arg(layout.boxes.size())));
+    QVERIFY(layout.showBoxes);
+
+    // 切换显示文字框勾选状态与清除/撤销
+    auto* showCheck = bookWs->inspector()->findChild<QCheckBox*>(QStringLiteral("bookTextShowBoxesCheck"));
+    auto* clearBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookTextClearBtn"));
+    QVERIFY(showCheck && clearBtn && clearBtn->isEnabled());
+    showCheck->setChecked(false);
+    QVERIFY(!doc->activePage()->textLayoutState().showBoxes);
+    showCheck->setChecked(true);
+    QVERIFY(doc->activePage()->textLayoutState().showBoxes);
+
+    const std::size_t boxCountBefore = doc->activePage()->textLayoutState().boxes.size();
+    clearBtn->click();
+    QCoreApplication::processEvents();
+    QVERIFY(doc->activePage()->textLayoutState().boxes.empty());
+
+    doc->history()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->activePage()->textLayoutState().boxes.size(), boxCountBefore);
+}
+
+void TestAppWorkspaces::ancientBookBindingDialogSixStylesPreviewExportAndAddPageWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_binding_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+
+    auto makePageImg = [&](const QString& fileName, const QColor& bg) -> QString {
+        QImage img(320, 440, QImage::Format_RGBA8888_Premultiplied);
+        img.fill(bg);
+        const QString fp = tempDir.filePath(fileName);
+        QString err;
+        return yh::io::ImageCodecService::saveImage(img, fp, 300.0, &err) ? fp : QString();
+    };
+
+    const QString p1 = makePageImg(QStringLiteral("兰亭一.png"), QColor(228, 214, 186));
+    const QString p2 = makePageImg(QStringLiteral("兰亭二.png"), QColor(220, 206, 178));
+    const QString p3 = makePageImg(QStringLiteral("兰亭三.png"), QColor(214, 198, 170));
+    QVERIFY(!p1.isEmpty() && !p2.isEmpty() && !p3.isEmpty());
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* bookWs = shell.ancientBookWorkspace();
+    auto* doc = bookWs->document();
+    QString err;
+    QVERIFY2(bookWs->openImageFiles({p1, p2, p3}, &err), qPrintable(err));
+    QCOMPARE(doc->pageCount(), 3);
+
+    const QString exportPngPath = tempDir.filePath(QStringLiteral("兰亭_卷轴装.png"));
+    const QString exportTifPath = tempDir.filePath(QStringLiteral("兰亭_贝叶经.tif"));
+
+    // 模拟点击右侧「装帧」按钮弹出模态 6 形制选择弹窗，在弹窗内完成：
+    // 1. 校验 6 张形制卡片齐全 -> 点击「卷轴装」合成预览 -> 导出 PNG
+    // 2. 点击「返回选择」 -> 点击「贝叶经」合成预览 -> 导出 TIF 并点击「添加到书页栏」
+    bool verifiedDialogFlow = false;
+    QString dialogFailReason;
+    QTimer::singleShot(30, this, [&]() {
+        yh::mod::BookBindingDialog* dlg = nullptr;
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (auto* cand = qobject_cast<yh::mod::BookBindingDialog*>(w)) {
+                dlg = cand;
+                break;
+            }
+        }
+        if (!dlg) {
+            dialogFailReason = QStringLiteral("BookBindingDialog did not open");
+            return;
+        }
+        for (int i = 0; i < 6; ++i) {
+            if (!dlg->findChild<QPushButton*>(QStringLiteral("bookBindingCard_%1").arg(i))) {
+                dialogFailReason = QStringLiteral("Missing binding card %1").arg(i);
+                dlg->reject();
+                return;
+            }
+        }
+
+        auto* scrollCard = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingCard_0"));
+        scrollCard->click();
+        if (!dlg->waitForComposeFinished(15000) || !dlg->hasResult()) {
+            dialogFailReason = QStringLiteral("Scroll compose failed");
+            dlg->reject();
+            return;
+        }
+        QString expErr;
+        if (!dlg->exportResultToFile(exportPngPath, &expErr)) {
+            dialogFailReason = QStringLiteral("Scroll PNG export failed: %1").arg(expErr);
+            dlg->reject();
+            return;
+        }
+
+        auto* backBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingBackBtn"));
+        backBtn->click();
+        QCoreApplication::processEvents();
+
+        auto* palmCard = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingCard_5"));
+        palmCard->click();
+        if (!dlg->waitForComposeFinished(15000) || !dlg->hasResult()) {
+            dialogFailReason = QStringLiteral("PalmLeaf compose failed");
+            dlg->reject();
+            return;
+        }
+        if (!dlg->exportResultToFile(exportTifPath, &expErr)) {
+            dialogFailReason = QStringLiteral("PalmLeaf TIFF export failed: %1").arg(expErr);
+            dlg->reject();
+            return;
+        }
+
+        verifiedDialogFlow = true;
+        auto* confirmBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingConfirmBtn"));
+        confirmBtn->click();
+    });
+
+    auto* bindBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookBindingToolButton"));
+    QVERIFY(bindBtn != nullptr);
+    bindBtn->click();
+    QCoreApplication::processEvents();
+
+    QVERIFY2(verifiedDialogFlow, qPrintable(dialogFailReason));
+
+    // 校验导出的 PNG 与 TIFF 文件真实落盘且分辨率有效
+    QImage exportedPng(exportPngPath);
+    QVERIFY(!exportedPng.isNull());
+    QVERIFY(exportedPng.width() > exportedPng.height());
+
+    const auto exportedTif = yh::io::ImageCodecService::loadImageToDevice(exportTifPath);
+    QVERIFY2(exportedTif.ok && exportedTif.imageSize.height() > exportedTif.imageSize.width(),
+             qPrintable(exportedTif.errorMessage));
+
+    // 校验「添加到书页栏」将成品页加入文档，且再次装帧时自动排除成品页避免嵌套装帧
+    QCOMPARE(doc->pageCount(), 4);
+    QVERIFY(doc->pageAt(3)->isBoundOutput());
+    QCOMPARE(doc->bindingConfig().style, yh::book::BookBindingStyle::PalmLeaf);
+    QCOMPARE(bookWs->collectBindablePageInputs().size(), static_cast<std::size_t>(3));
+}
+
+void TestAppWorkspaces::ancientBookCalligraphyRecognitionStructuredPopupAndRetryWorkflow()
+{
+    // RAII 保护现有 AppSettings，避免污染用户本地 API Key 与配置
+    const yh::core::AppSettingsData savedSettings = yh::core::AppSettings::instance().load();
+    struct SettingsGuard {
+        yh::core::AppSettingsData orig;
+        ~SettingsGuard() { yh::core::AppSettings::instance().save(orig); }
+    } settingsGuard{savedSettings};
+
+    // 校验全项目默认 AI 模型已全部统一指向火山方舟 Seed / Seedream 系列
+    QCOMPARE(yh::core::AppSettingsData::defaultCalligraphyModelName(), QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(
+        yh::core::AppSettingsData::defaultCalligraphyApiEndpoint(),
+        QStringLiteral("https://ark.cn-beijing.volces.com/api/v3/chat/completions"));
+    QCOMPARE(yh::core::AppSettingsData::defaultBookRestorePromptModelName(), QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(
+        yh::core::AppSettingsData::defaultBookRestorePromptApiEndpoint(),
+        QStringLiteral("https://ark.cn-beijing.volces.com/api/v3/chat/completions"));
+    QCOMPARE(yh::core::AppSettingsData::defaultBookRestoreModelName(), QStringLiteral("doubao-seedream-5-5-261028"));
+    QCOMPARE(
+        yh::core::AppSettingsData::defaultBookRestoreApiEndpoint(),
+        QStringLiteral("https://ark.cn-beijing.volces.com/api/v3/images/generations"));
+    QCOMPARE(yh::core::AppSettingsData::defaultAiPromptModelName(), QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(yh::core::AppSettingsData::defaultAiModelName(), QStringLiteral("doubao-seedream-5-5-261028"));
+
+    // 校验内置 VL 修复提示词系统指令与输出清洗器
+    const QString vlSysPrompt = yh::ai::OnlineApiRestorePromptProvider::defaultSystemPrompt();
+    QVERIFY(vlSysPrompt.contains(QStringLiteral("你是图像修复提示词专家")));
+    QVERIFY(vlSysPrompt.contains(QStringLiteral("1. 清除干扰物")));
+    QVERIFY(vlSysPrompt.contains(QStringLiteral("2. 修复破损瑕疵")));
+    QVERIFY(vlSysPrompt.contains(QStringLiteral("3. 提升画质光影")));
+    QVERIFY(vlSysPrompt.contains(QStringLiteral("4. 严格保持主体")));
+    QVERIFY(vlSysPrompt.contains(QStringLiteral("字数控制在 120~200 字之间")));
+    QCOMPARE(
+        yh::ai::OnlineApiRestorePromptProvider::sanitizeGeneratedPrompt(
+            QStringLiteral("<think>先分析污渍位置</think>\n```text\n“彻底清除页面边角水渍与破洞，平滑填充原有纸张纹理。”\n```")),
+        QStringLiteral("彻底清除页面边角水渍与破洞，平滑填充原有纸张纹理。"));
+
+    // 启动本地 Mock HTTP 服务端，同时模拟三个火山引擎方舟接口：
+    // A. 豆包 Seed 书法识别（/api/v3/calligraphy/chat/completions）：
+    //    - 第 1 次：校验整张图像 Data URI + 统一 Ark Key + 默认模型 doubao-seed-2-1-pro-260915 + 严格 json_schema，返回「仿宋」
+    //    - 第 2 次（点击「重新检测」）：返回 HTTP 400 不支持 json_schema，验证自动降级 json_object
+    //    - 第 3 次（自动降级重试）：校验 response_format.type == json_object，返回「楷书」
+    // B. 豆包 Seed VL 提示词生成（/api/v3/prompt/chat/completions）：
+    //    - 提示词输入框留空时，先调用 VL 模型结合原图生成修复指令，校验系统提示词、原图 Data URI 与书体提示
+    // C. 豆包 Seedream 5.5 古籍修复（POST /api/v3/images/generations -> GET 下载结果图）：
+    //    - 自动路径：校验收到的是 VL 生成并清洗后的修复指令；
+    //    - 手动路径：当用户手动填写提示词时，验证跳过 VL 模型直接提交给 Seedream 5.5
+    QTcpServer server;
+    QVERIFY(server.listen(QHostAddress::LocalHost, 0));
+
+    int requestCount = 0;
+    QString firstAuthHeader;
+    QString firstModel;
+    QString firstRespFmtType;
+    bool firstHadFullImage = false;
+    QString fallbackRespFmtType;
+
+    int vlPromptRequestCount = 0;
+    QString vlPromptAuthHeader;
+    QString vlPromptModel;
+    QString vlPromptSystemMsg;
+    QString vlPromptUserText;
+    bool vlPromptHadImageDataUri = false;
+    const QString mockGeneratedVlPrompt = QStringLiteral(
+        "彻底清除页面四周泛黄水渍、零星黑斑及右上角虫蛀破洞，使用周边古纸纤维纹理平滑填充修补缺损区域，"
+        "去雾提清并轻微锐化墨迹边缘，自然补全局部断缺的楷书笔画细节，校正整体偏灰低对比度并均匀光影，"
+        "严格保留原图构图比例、竖排栏线、原有文字排版与宣纸质感，严禁篡改原文字内容或改变书体风格。");
+
+    int restoreRequestCount = 0;
+    int restoreDownloadCount = 0;
+    QString restoreAuthHeader;
+    QString restoreModel;
+    QString restorePrompt;
+    QString restoreSizeParam;
+    QString restoreOutputFormat;
+    QString restoreResponseFormat;
+    bool restoreWatermark = true;
+    bool restoreHadSequentialParam = true;
+    bool restoreHadImageDataUri = false;
+
+    // 预生成一张视觉可区分的修复结果图（偏暖青绿纸色 RGB 210, 232, 188）
+    QByteArray mockRestoredPngRaw;
+    {
+        QImage restoredImg(880, 1184, QImage::Format_RGBA8888_Premultiplied);
+        restoredImg.fill(QColor(210, 232, 188));
+        QPainter p(&restoredImg);
+        p.setPen(QColor(30, 34, 28));
+        p.drawRect(32, 32, 816, 1120);
+        QBuffer buf(&mockRestoredPngRaw);
+        buf.open(QIODevice::WriteOnly);
+        QVERIFY(restoredImg.save(&buf, "PNG"));
+    }
+
+    QObject::connect(&server, &QTcpServer::newConnection, &server, [&]() {
+        while (QTcpSocket* sock = server.nextPendingConnection()) {
+            auto buffer = std::make_shared<QByteArray>();
+            QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buffer]() {
+                buffer->append(sock->readAll());
+                const int headerEnd = buffer->indexOf("\r\n\r\n");
+                if (headerEnd < 0) {
+                    return;
+                }
+                const QByteArray headerPart = buffer->left(headerEnd);
+                const QList<QByteArray> headerLines = headerPart.split('\n');
+                const QByteArray reqLine = headerLines.isEmpty() ? QByteArray() : headerLines.first().trimmed();
+                int contentLen = 0;
+                QString authHeader;
+                for (const QByteArray& line : headerLines) {
+                    const QByteArray lower = line.toLower();
+                    if (lower.startsWith("content-length:")) {
+                        contentLen = line.mid(15).trimmed().toInt();
+                    } else if (lower.startsWith("authorization:")) {
+                        authHeader = QString::fromUtf8(line.mid(14).trimmed());
+                    }
+                }
+                const QByteArray bodyPart = buffer->mid(headerEnd + 4);
+                if (bodyPart.size() < contentLen) {
+                    return;
+                }
+
+                QByteArray httpResp;
+                if (reqLine.startsWith("GET ") && reqLine.contains("/downloads/seedream-restored.png")) {
+                    ++restoreDownloadCount;
+                    httpResp = "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: "
+                        + QByteArray::number(mockRestoredPngRaw.size())
+                        + "\r\nConnection: close\r\n\r\n" + mockRestoredPngRaw;
+                } else if (reqLine.contains("/prompt/chat/completions")) {
+                    const QJsonObject reqObj = QJsonDocument::fromJson(bodyPart.left(contentLen)).object();
+                    ++vlPromptRequestCount;
+                    vlPromptAuthHeader = authHeader;
+                    vlPromptModel = reqObj.value(QStringLiteral("model")).toString();
+                    vlPromptSystemMsg.clear();
+                    vlPromptUserText.clear();
+                    vlPromptHadImageDataUri = false;
+                    const QJsonArray msgs = reqObj.value(QStringLiteral("messages")).toArray();
+                    for (const QJsonValue& mv : msgs) {
+                        const QJsonObject mObj = mv.toObject();
+                        const QString role = mObj.value(QStringLiteral("role")).toString();
+                        if (role == QStringLiteral("system")) {
+                            vlPromptSystemMsg = mObj.value(QStringLiteral("content")).toString();
+                        } else if (role == QStringLiteral("user")) {
+                            const QJsonArray content = mObj.value(QStringLiteral("content")).toArray();
+                            for (const QJsonValue& cv : content) {
+                                const QJsonObject item = cv.toObject();
+                                const QString imgUrl = item.value(QStringLiteral("image_url")).toObject()
+                                                           .value(QStringLiteral("url")).toString();
+                                if (imgUrl.startsWith(QStringLiteral("data:image/")) && imgUrl.size() > 256) {
+                                    vlPromptHadImageDataUri = true;
+                                }
+                                const QString txt = item.value(QStringLiteral("text")).toString();
+                                if (!txt.isEmpty()) {
+                                    vlPromptUserText = txt;
+                                }
+                            }
+                        }
+                    }
+
+                    QJsonObject respMsg;
+                    respMsg[QStringLiteral("role")] = QStringLiteral("assistant");
+                    respMsg[QStringLiteral("content")] = QStringLiteral("<think>识别到纸面污渍与缺字</think>\n```text\n%1\n```")
+                                                             .arg(mockGeneratedVlPrompt);
+                    QJsonObject respChoice;
+                    respChoice[QStringLiteral("message")] = respMsg;
+                    QJsonObject respRoot;
+                    respRoot[QStringLiteral("id")] = QStringLiteral("req-vl-prompt-1");
+                    respRoot[QStringLiteral("choices")] = QJsonArray{respChoice};
+                    const QByteArray payload = QJsonDocument(respRoot).toJson(QJsonDocument::Compact);
+                    httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                        + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+                } else if (reqLine.contains("/images/generations")) {
+                    const QJsonObject reqObj = QJsonDocument::fromJson(bodyPart.left(contentLen)).object();
+                    ++restoreRequestCount;
+                    restoreAuthHeader = authHeader;
+                    restoreModel = reqObj.value(QStringLiteral("model")).toString();
+                    restorePrompt = reqObj.value(QStringLiteral("prompt")).toString();
+                    restoreSizeParam = reqObj.value(QStringLiteral("size")).toString();
+                    restoreOutputFormat = reqObj.value(QStringLiteral("output_format")).toString();
+                    restoreResponseFormat = reqObj.value(QStringLiteral("response_format")).toString();
+                    restoreWatermark = reqObj.value(QStringLiteral("watermark")).toBool(true);
+                    restoreHadSequentialParam = reqObj.contains(QStringLiteral("sequential_image_generation"));
+                    const QString imgStr = reqObj.value(QStringLiteral("image")).toString();
+                    restoreHadImageDataUri = imgStr.startsWith(QStringLiteral("data:image/png;base64,"))
+                        && imgStr.size() > 256;
+
+                    const QString dlUrl = QStringLiteral("http://127.0.0.1:%1/downloads/seedream-restored.png")
+                                              .arg(server.serverPort());
+                    const QByteArray payload = QStringLiteral(
+                        "{\"model\":\"doubao-seedream-5-5-261028\",\"created\":1766148917,"
+                        "\"data\":[{\"url\":\"%1\",\"size\":\"880x1184\"}]}")
+                                                   .arg(dlUrl)
+                                                   .toUtf8();
+                    httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                               "x-request-id: req-seedream-55-1\r\nContent-Length: "
+                        + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+                } else {
+                    const QJsonObject reqObj = QJsonDocument::fromJson(bodyPart.left(contentLen)).object();
+                    ++requestCount;
+                    const QString reqModel = reqObj.value(QStringLiteral("model")).toString();
+                    const QString fmtType = reqObj.value(QStringLiteral("response_format")).toObject()
+                                                  .value(QStringLiteral("type")).toString();
+
+                    bool hasImageDataUri = false;
+                    const QJsonArray msgs = reqObj.value(QStringLiteral("messages")).toArray();
+                    for (const QJsonValue& mv : msgs) {
+                        const QJsonArray content = mv.toObject().value(QStringLiteral("content")).toArray();
+                        for (const QJsonValue& cv : content) {
+                            const QString imgUrl = cv.toObject().value(QStringLiteral("image_url")).toObject()
+                                                       .value(QStringLiteral("url")).toString();
+                            if (imgUrl.startsWith(QStringLiteral("data:image/")) && imgUrl.size() > 256) {
+                                hasImageDataUri = true;
+                            }
+                        }
+                    }
+
+                    if (requestCount == 1) {
+                        firstAuthHeader = authHeader;
+                        firstModel = reqModel;
+                        firstRespFmtType = fmtType;
+                        firstHadFullImage = hasImageDataUri;
+
+                        const QByteArray payload = QByteArrayLiteral(
+                            "{\"id\":\"req-callig-1\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":"
+                            "\"{\\\"script_style\\\":\\\"仿宋\\\",\\\"font_category\\\":\\\"fangsong\\\","
+                            "\\\"confidence\\\":0.96,\\\"era_style\\\":\\\"明清刻本仿宋风格\\\","
+                            "\\\"transcript\\\":\\\"永和九年\\\",\\\"analysis\\\":\\\"横细竖粗，挺拔匀称\\\"}\"}}]}");
+                        httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                            + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+                    } else if (requestCount == 2) {
+                        const QByteArray errBody = QByteArrayLiteral(
+                            "{\"error\":{\"code\":\"InvalidParameter\",\"message\":\"response_format json_schema is not supported\"}}");
+                        httpResp = "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: "
+                            + QByteArray::number(errBody.size()) + "\r\nConnection: close\r\n\r\n" + errBody;
+                    } else {
+                        fallbackRespFmtType = fmtType;
+                        const QByteArray payload = QByteArrayLiteral(
+                            "{\"id\":\"req-callig-2\",\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":"
+                            "\"{\\\"script_style\\\":\\\"楷书\\\",\\\"font_category\\\":\\\"kai\\\","
+                            "\\\"confidence\\\":0.94,\\\"era_style\\\":\\\"唐楷端庄风貌\\\","
+                            "\\\"transcript\\\":\\\"兰亭集序\\\",\\\"analysis\\\":\\\"结构谨严，点画分明\\\"}\"}}]}");
+                        httpResp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                            + QByteArray::number(payload.size()) + "\r\nConnection: close\r\n\r\n" + payload;
+                    }
+                }
+
+                sock->write(httpResp);
+                sock->flush();
+                sock->disconnectFromHost();
+                sock->deleteLater();
+            });
+        }
+    });
+
+    yh::core::AppSettingsData testCfg = savedSettings;
+    testCfg.arkApiKey = QStringLiteral("ark-test-seedream-55-mock");
+    testCfg.calligraphyApiEndpoint = QStringLiteral("http://127.0.0.1:%1/api/v3/calligraphy/chat/completions").arg(server.serverPort());
+    testCfg.calligraphyModelName = yh::core::AppSettingsData::defaultCalligraphyModelName();
+    testCfg.bookRestorePromptApiEndpoint = QStringLiteral("http://127.0.0.1:%1/api/v3/prompt/chat/completions").arg(server.serverPort());
+    testCfg.bookRestorePromptModelName = yh::core::AppSettingsData::defaultBookRestorePromptModelName();
+    testCfg.bookRestoreApiEndpoint = QStringLiteral("http://127.0.0.1:%1/api/v3/images/generations").arg(server.serverPort());
+    testCfg.bookRestoreModelName = yh::core::AppSettingsData::defaultBookRestoreModelName();
+    yh::core::AppSettings::instance().save(testCfg);
+
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_book_callig_ui_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+    const QString pagePath = tempDir.filePath(QStringLiteral("仿宋古籍页.png"));
+    {
+        QImage page(360, 480, QImage::Format_RGBA8888_Premultiplied);
+        page.fill(QColor(236, 226, 200));
+        QPainter p(&page);
+        p.setPen(QColor(34, 28, 22));
+        p.drawRect(24, 24, 312, 432);
+        QVERIFY(page.save(pagePath, "PNG"));
+    }
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* bookWs = shell.ancientBookWorkspace();
+    auto* doc = bookWs->document();
+    QString err;
+    QVERIFY2(bookWs->openImageFiles({pagePath}, &err), qPrintable(err));
+    QCOMPARE(doc->pageCount(), 1);
+
+    // 1. 点击右侧「书法识别」工具，校验仅保留书法识别控件、无模型选择下拉框且隐去「大模型」文案
+    auto* calligToolBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookCalligraphyToolButton"));
+    auto* restoreToolBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookRestoreToolButton"));
+    QVERIFY(calligToolBtn != nullptr && restoreToolBtn != nullptr);
+    QCOMPARE(restoreToolBtn->text(), QStringLiteral("古籍修复"));
+
+    calligToolBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::Calligraphy);
+
+    auto* calligPage = bookWs->inspector()->findChild<QWidget*>(QStringLiteral("bookCalligraphyInspectorPage"));
+    QVERIFY(calligPage != nullptr);
+    QVERIFY(calligPage->findChildren<QComboBox*>().isEmpty()); // 属性栏无模型选择 UI
+    QVERIFY(calligPage->findChild<QPushButton*>(QStringLiteral("bookRestoreRunBtn")) == nullptr); // 古籍修复已独立分离
+    for (QLabel* lbl : calligPage->findChildren<QLabel*>()) {
+        QVERIFY2(!lbl->text().contains(QStringLiteral("大模型")), qPrintable(lbl->text()));
+    }
+    for (QPushButton* btn : calligPage->findChildren<QPushButton*>()) {
+        QVERIFY2(!btn->text().contains(QStringLiteral("大模型")), qPrintable(btn->text()));
+    }
+
+    auto* calligApiInfoLbl = calligPage->findChild<QLabel*>(QStringLiteral("bookCalligraphyApiInfoLabel"));
+    auto* recognizeBtn = calligPage->findChild<QPushButton*>(QStringLiteral("bookCalligraphyRecognizeBtn"));
+    auto* showResBtn = calligPage->findChild<QPushButton*>(QStringLiteral("bookCalligraphyShowResultBtn"));
+    QVERIFY(calligApiInfoLbl && recognizeBtn && showResBtn);
+    QVERIFY(calligApiInfoLbl->text().contains(QStringLiteral("doubao-seed-2-1-pro-260915")));
+    QVERIFY(calligApiInfoLbl->text().contains(QStringLiteral("已配置")));
+    QVERIFY(recognizeBtn->isEnabled());
+    QVERIFY(!showResBtn->isEnabled());
+
+    // 2. 点击属性面板「识别书法」 -> 发送整页图像给火山方舟 doubao-seed-2-1-pro-260915 并弹出「书法识别」结果窗
+    recognizeBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        bookWs->activeCalligraphyDialog() != nullptr
+            && bookWs->activeCalligraphyDialog()->statusHeadingText() == QStringLiteral("识别成功"),
+        8000);
+
+    auto* dlg = bookWs->activeCalligraphyDialog();
+    QVERIFY(dlg != nullptr && dlg->isVisible());
+    QCOMPARE(dlg->windowTitle(), QStringLiteral("书法识别"));
+    QCOMPARE(dlg->statusHeadingText(), QStringLiteral("识别成功"));
+    QCOMPARE(dlg->fontCaptionText(), QStringLiteral("字体为：仿宋"));
+    QCOMPARE(firstAuthHeader, QStringLiteral("Bearer ark-test-seedream-55-mock"));
+    QCOMPARE(firstModel, QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(firstRespFmtType, QStringLiteral("json_schema"));
+    QVERIFY(firstHadFullImage);
+    QVERIFY(doc->activePage()->calligraphyState().valid);
+    QCOMPARE(doc->activePage()->calligraphyState().scriptStyle, QStringLiteral("仿宋"));
+    QCOMPARE(doc->activePage()->calligraphyState().fontCategory, QStringLiteral("fangsong"));
+    QVERIFY(showResBtn->isEnabled());
+
+    // 3. 点击弹窗内「重新检测」 -> 验证 json_schema 400 自动降级 json_object 并更新为「楷书」
+    auto* retryBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookCalligraphyRetryBtn"));
+    auto* confirmBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookCalligraphyConfirmBtn"));
+    QVERIFY(retryBtn && confirmBtn);
+    retryBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        requestCount == 3 && dlg->fontCaptionText() == QStringLiteral("字体为：楷书"),
+        8000);
+    QCOMPARE(fallbackRespFmtType, QStringLiteral("json_object"));
+    QCOMPARE(dlg->statusHeadingText(), QStringLiteral("识别成功"));
+    QCOMPARE(doc->activePage()->calligraphyState().scriptStyle, QStringLiteral("楷书"));
+
+    // 4. 点击「确定」关闭弹窗
+    confirmBtn->click();
+    QCoreApplication::processEvents();
+    QVERIFY(!dlg->isVisible());
+
+    // 5. 点击独立的右侧「古籍修复」工具按钮 -> 校验独立属性页、无模型选择下拉、无 VL 指令展示组件
+    restoreToolBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::Restore);
+
+    auto* restorePage = bookWs->inspector()->findChild<QWidget*>(QStringLiteral("bookRestoreInspectorPage"));
+    QVERIFY(restorePage != nullptr);
+    QVERIFY(restorePage->findChildren<QComboBox*>().isEmpty()); // 属性栏无模型选择 UI
+    QVERIFY(restorePage->findChild<QLabel*>(QStringLiteral("bookCalligraphyRestoreGeneratedPromptLabel")) == nullptr); // 已移除 VL 指令展示组件
+    for (QLabel* lbl : restorePage->findChildren<QLabel*>()) {
+        QVERIFY2(!lbl->text().contains(QStringLiteral("大模型")), qPrintable(lbl->text()));
+    }
+    for (QPushButton* btn : restorePage->findChildren<QPushButton*>()) {
+        QVERIFY2(!btn->text().contains(QStringLiteral("大模型")), qPrintable(btn->text()));
+    }
+
+    auto* restoreApiInfoLbl = restorePage->findChild<QLabel*>(QStringLiteral("bookRestoreApiInfoLabel"));
+    auto* restorePromptEdit = restorePage->findChild<QLineEdit*>(QStringLiteral("bookRestorePromptEdit"));
+    auto* restoreBtn = restorePage->findChild<QPushButton*>(QStringLiteral("bookRestoreRunBtn"));
+    QVERIFY(restoreApiInfoLbl && restorePromptEdit && restoreBtn);
+    QVERIFY(restoreApiInfoLbl->text().contains(QStringLiteral("doubao-seed-2-1-pro-260915")));
+    QVERIFY(restoreApiInfoLbl->text().contains(QStringLiteral("doubao-seedream-5-5-261028")));
+    QVERIFY(restoreApiInfoLbl->text().contains(QStringLiteral("已配置")));
+    QVERIFY(restoreBtn->isEnabled());
+
+    // 6. 提示词留空时点击「修复破损与缺字」 -> 先调 VL 生成修复指令，再提交豆包 Seedream 5.5 正式修复并下载应用
+    QVERIFY(restorePromptEdit->text().trimmed().isEmpty());
+    restoreBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        vlPromptRequestCount == 1 && restoreRequestCount == 1 && restoreDownloadCount == 1 && restoreBtn->isEnabled(),
+        8000);
+    QCOMPARE(vlPromptAuthHeader, QStringLiteral("Bearer ark-test-seedream-55-mock"));
+    QCOMPARE(vlPromptModel, QStringLiteral("doubao-seed-2-1-pro-260915"));
+    QCOMPARE(vlPromptSystemMsg, vlSysPrompt);
+    QVERIFY(vlPromptHadImageDataUri);
+    QVERIFY(vlPromptUserText.contains(QStringLiteral("楷书")));
+
+    QCOMPARE(restoreAuthHeader, QStringLiteral("Bearer ark-test-seedream-55-mock"));
+    QCOMPARE(restoreModel, QStringLiteral("doubao-seedream-5-5-261028"));
+    QVERIFY(restoreHadImageDataUri);
+    QCOMPARE(restoreSizeParam, QStringLiteral("880x1184"));
+    QCOMPARE(restoreOutputFormat, QStringLiteral("png"));
+    QCOMPARE(restoreResponseFormat, QStringLiteral("url"));
+    QCOMPARE(restoreWatermark, false);
+    QVERIFY(!restoreHadSequentialParam);
+    QCOMPARE(restorePrompt, mockGeneratedVlPrompt);
+    QVERIFY(restorePromptEdit->text().isEmpty());
+
+    QCOMPARE(doc->activePage()->pageSize(), QSize(360, 480));
+    std::uint8_t centerPx[4] = {};
+    doc->activePage()->displayDeviceForRead()->readRect(QRect(180, 240, 1, 1), centerPx, 4);
+    QVERIFY2(
+        std::abs(static_cast<int>(centerPx[0]) - 210) <= 3
+            && std::abs(static_cast<int>(centerPx[1]) - 232) <= 3
+            && std::abs(static_cast<int>(centerPx[2]) - 188) <= 3,
+        qPrintable(QStringLiteral("Unexpected restored pixel RGB(%1,%2,%3)")
+                       .arg(centerPx[0]).arg(centerPx[1]).arg(centerPx[2])));
+
+    // 撤销恢复为原图，重做重新应用修复结果
+    doc->history()->undo();
+    doc->activePage()->displayDeviceForRead()->readRect(QRect(180, 240, 1, 1), centerPx, 4);
+    QCOMPARE(centerPx[0], static_cast<std::uint8_t>(236));
+    QCOMPARE(centerPx[1], static_cast<std::uint8_t>(226));
+    QCOMPARE(centerPx[2], static_cast<std::uint8_t>(200));
+
+    doc->history()->redo();
+    doc->activePage()->displayDeviceForRead()->readRect(QRect(180, 240, 1, 1), centerPx, 4);
+    QVERIFY(std::abs(static_cast<int>(centerPx[0]) - 210) <= 3);
+    QVERIFY(std::abs(static_cast<int>(centerPx[1]) - 232) <= 3);
+    QVERIFY(std::abs(static_cast<int>(centerPx[2]) - 188) <= 3);
+
+    // 7. 当用户手动填写提示词时点击「修复破损与缺字」 -> 忽略 VL 步骤，直接把手动提示词与原图提交给 Seedream 5.5
+    const QString manualPrompt = QStringLiteral("彻底清除右侧虫蛀破洞与墨污，平滑填充原纸纹理，严格保留原有楷书排版不变。");
+    restorePromptEdit->setText(manualPrompt);
+    restoreBtn->click();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        restoreRequestCount == 2 && restoreDownloadCount == 2 && restoreBtn->isEnabled(),
+        8000);
+    QCOMPARE(vlPromptRequestCount, 1); // VL 模型未被重复调用
+    QCOMPARE(restorePrompt, manualPrompt);
 }
 
 QTEST_MAIN(TestAppWorkspaces)

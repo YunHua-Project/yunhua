@@ -1,6 +1,8 @@
 #include "modules/painting_restore/PaintingRestoreWorkspace.h"
 
 #include "ai/OnlineApiRestorationProvider.h"
+#include "ai/OnlineApiRestorePromptProvider.h"
+#include "algo/HealingOps.h"
 #include "core/AppSettings.h"
 #include "core/PaintDevice.h"
 #include "document/Document.h"
@@ -28,11 +30,14 @@
 #include <QAction>
 #include <QApplication>
 #include <QBuffer>
+#include <QComboBox>
+#include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFormLayout>
@@ -54,11 +59,13 @@
 #include <QSpinBox>
 #include <QStandardPaths>
 #include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <thread>
 
 #ifdef Q_OS_WIN
@@ -72,27 +79,242 @@ namespace yh::mod {
 
 namespace {
 
-// 按 qwen-image-3.0-pro 的分辨率窗口 [512*512 .. 2048*2048] 自动推导最适配 1K 档位、保比例且为 16 倍数的尺寸
-QSize computeQwenApiImageSize(const QSize& roiSize)
+// 按火山方舟豆包 Seedream 5.5 原生像素范围 [921,600 (1K) .. 8,294,400 (3K)] 推导保比例尺寸：
+// 若原 ROI 已位于合法区间内，直接 1:1 零缩放提交，避免不必要的重采样模糊；
+// 仅当小于最小像素或超过 3K 上限时才按等比对齐至 16 的倍数。
+QSize computeSeedreamApiImageSize(const QSize& roiSize)
 {
-    const double w = std::max(1, roiSize.width());
-    const double h = std::max(1, roiSize.height());
-    const double area = w * h;
+    const int rawW = std::max(1, roiSize.width());
+    const int rawH = std::max(1, roiSize.height());
+    const double rawRatio = static_cast<double>(rawW) / static_cast<double>(rawH);
+    const std::int64_t rawArea = static_cast<std::int64_t>(rawW) * static_cast<std::int64_t>(rawH);
 
-    double scale = 1.0;
-    constexpr double kMinArea = 512.0 * 512.0;
-    constexpr double kMaxArea = 1280.0 * 1280.0;
-    if (area < kMinArea) {
-        scale = std::sqrt(kMinArea / area);
-    } else if (area > kMaxArea) {
-        scale = std::sqrt(kMaxArea / area);
+    constexpr std::int64_t kSeedreamMinPixels = 921600LL;
+    constexpr std::int64_t kSeedreamMaxPixels = 8294400LL; // 3K (2880 x 2880)
+    constexpr double kTargetMinArea = 1048576.0;           // 1024 * 1024
+    constexpr double kTargetMaxArea = 8294400.0;           // 2880 * 2880
+
+    if (rawArea >= kSeedreamMinPixels && rawArea <= kSeedreamMaxPixels
+        && rawRatio >= (1.0 / 16.0) && rawRatio <= 16.0) {
+        return QSize(rawW, rawH);
     }
 
-    int aw = static_cast<int>(std::lround((w * scale) / 16.0)) * 16;
-    int ah = static_cast<int>(std::lround((h * scale) / 16.0)) * 16;
-    aw = std::clamp(aw, 512, 1536);
-    ah = std::clamp(ah, 512, 1536);
+    double w = static_cast<double>(rawW);
+    double h = static_cast<double>(rawH);
+    if (rawRatio > 16.0) {
+        w = h * 16.0;
+    } else if (rawRatio < (1.0 / 16.0)) {
+        h = w * 16.0;
+    }
+
+    const double area = w * h;
+    double scale = 1.0;
+    if (area < kTargetMinArea) {
+        scale = std::sqrt(kTargetMinArea / area);
+    } else if (area > kTargetMaxArea) {
+        scale = std::sqrt(kTargetMaxArea / area);
+    }
+
+    int aw = std::max(64, static_cast<int>(std::lround((w * scale) / 16.0)) * 16);
+    int ah = std::max(64, static_cast<int>(std::lround((h * scale) / 16.0)) * 16);
+    while (static_cast<std::int64_t>(aw) * static_cast<std::int64_t>(ah) < kSeedreamMinPixels) {
+        if (aw <= ah) {
+            aw += 16;
+        } else {
+            ah += 16;
+        }
+    }
+    while (static_cast<std::int64_t>(aw) * static_cast<std::int64_t>(ah) > kSeedreamMaxPixels && aw > 64 && ah > 64) {
+        if (aw >= ah) {
+            aw -= 16;
+        } else {
+            ah -= 16;
+        }
+    }
     return QSize(aw, ah);
+}
+
+// 使用 OpenCV Lanczos4 (放大保边) / Area (缩小抗锯齿) 执行高保真缩放，避免 Qt::SmoothTransformation 放大发糊
+QImage resizeImageHighQuality(const QImage& src, const QSize& dstSize)
+{
+    if (src.isNull() || !dstSize.isValid() || dstSize.isEmpty()) {
+        return {};
+    }
+    QImage srcPremul = (src.format() == QImage::Format_RGBA8888_Premultiplied)
+        ? src
+        : src.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+    if (srcPremul.size() == dstSize) {
+        return srcPremul;
+    }
+    QImage dst(dstSize, QImage::Format_RGBA8888_Premultiplied);
+    if (!algo::resizeRgba8Premul(
+            srcPremul.constBits(),
+            srcPremul.width(),
+            srcPremul.height(),
+            srcPremul.bytesPerLine(),
+            dstSize.width(),
+            dstSize.height(),
+            dst.bits(),
+            dst.bytesPerLine())) {
+        return srcPremul.scaled(dstSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    }
+    return dst;
+}
+
+// 生成与干净 ROI 同尺寸的双图定位标记图（图2）：
+// 内部叠加 38% 半透明亮洋红（不完全遮挡底图裂纹/破损纹理），外缘勾勒 2..4px 实色洋红轮廓，
+// 让 VL 与 Seedream 5.5 精准定位任意大小涂抹区，同时由图1提供无污染原始底色参考。
+QImage buildVisualMarkedOverlayImage(
+    const QImage& cleanApiImg,
+    const core::PaintDevice& maskDevice,
+    const QRect& roiRect)
+{
+    if (cleanApiImg.isNull() || roiRect.isEmpty()) {
+        return {};
+    }
+    const int roiW = roiRect.width();
+    const int roiH = roiRect.height();
+    QImage maskNative(roiW, roiH, QImage::Format_Grayscale8);
+    maskNative.fill(0);
+    maskDevice.readRect(roiRect, maskNative.bits(), maskNative.bytesPerLine());
+
+    const QImage maskApi = (maskNative.size() == cleanApiImg.size())
+        ? maskNative
+        : maskNative.scaled(cleanApiImg.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
+    QImage marked = cleanApiImg.convertToFormat(QImage::Format_RGB888);
+    const int w = marked.width();
+    const int h = marked.height();
+    const int strokePx = std::clamp(std::min(w, h) / 360, 2, 4);
+
+    // 预构建二值掩码以便快速检测外围 2..4px 细轮廓线
+    std::vector<std::uint8_t> inside(static_cast<std::size_t>(w) * static_cast<std::size_t>(h), 0);
+    for (int y = 0; y < h; ++y) {
+        const std::uint8_t* mRow = maskApi.constScanLine(y);
+        std::uint8_t* iRow = inside.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            if (mRow[x] >= 16) {
+                iRow[x] = 1;
+            }
+        }
+    }
+
+    for (int y = 0; y < h; ++y) {
+        std::uint8_t* rgbRow = marked.scanLine(y);
+        const std::uint8_t* mRow = maskApi.constScanLine(y);
+        const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(w);
+        for (int x = 0; x < w; ++x) {
+            if (inside[rowOff + static_cast<std::size_t>(x)] != 0) {
+                const float alpha = 0.38f * (static_cast<float>(mRow[x]) / 255.0f);
+                const float invA = 1.0f - alpha;
+                rgbRow[x * 3 + 0] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 0] * invA + 255.0f * alpha));
+                rgbRow[x * 3 + 1] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 1] * invA + 32.0f * alpha));
+                rgbRow[x * 3 + 2] = static_cast<std::uint8_t>(std::lround(rgbRow[x * 3 + 2] * invA + 96.0f * alpha));
+                continue;
+            }
+            bool onOuterContour = false;
+            const int y0 = std::max(0, y - strokePx);
+            const int y1 = std::min(h - 1, y + strokePx);
+            const int x0 = std::max(0, x - strokePx);
+            const int x1 = std::min(w - 1, x + strokePx);
+            for (int ny = y0; ny <= y1 && !onOuterContour; ++ny) {
+                const std::uint8_t* nRow = inside.data() + static_cast<std::size_t>(ny) * static_cast<std::size_t>(w);
+                for (int nx = x0; nx <= x1; ++nx) {
+                    if (nRow[nx] != 0) {
+                        onOuterContour = true;
+                        break;
+                    }
+                }
+            }
+            if (onOuterContour) {
+                rgbRow[x * 3 + 0] = 255;
+                rgbRow[x * 3 + 1] = 24;
+                rgbRow[x * 3 + 2] = 90;
+            }
+        }
+    }
+    return marked;
+}
+
+// 优先编码无损 PNG；仅当 3K 复杂噪点扫描图超过方舟上传体积阈值时回退为 Q96 高品质 JPEG
+QByteArray encodeImageForArkPayload(const QImage& img, int maxBytes, QString* outMime)
+{
+    QByteArray pngBytes;
+    {
+        QBuffer buf(&pngBytes);
+        buf.open(QIODevice::WriteOnly);
+        img.save(&buf, "PNG");
+    }
+    if (!pngBytes.isEmpty() && (maxBytes <= 0 || pngBytes.size() <= maxBytes)) {
+        if (outMime) *outMime = QStringLiteral("image/png");
+        return pngBytes;
+    }
+
+    QByteArray jpgBytes;
+    {
+        QBuffer buf(&jpgBytes);
+        buf.open(QIODevice::WriteOnly);
+        img.save(&buf, "JPEG", 96);
+    }
+    if (!jpgBytes.isEmpty()) {
+        if (outMime) *outMime = QStringLiteral("image/jpeg");
+        return jpgBytes;
+    }
+
+    if (outMime) *outMime = QStringLiteral("image/png");
+    return pngBytes;
+}
+
+QRect computeNormalizedMaskBox1000(const QRect& maskBoundsCanvas, const QRect& roiCanvasRect)
+{
+    if (roiCanvasRect.isEmpty() || maskBoundsCanvas.isEmpty()) {
+        return {};
+    }
+    const QRect local = maskBoundsCanvas.intersected(roiCanvasRect).translated(-roiCanvasRect.topLeft());
+    if (local.isEmpty()) {
+        return {};
+    }
+    const int rw = std::max(1, roiCanvasRect.width());
+    const int rh = std::max(1, roiCanvasRect.height());
+    const int x1 = std::clamp(static_cast<int>(std::lround(static_cast<double>(local.left()) * 1000.0 / rw)), 0, 1000);
+    const int y1 = std::clamp(static_cast<int>(std::lround(static_cast<double>(local.top()) * 1000.0 / rh)), 0, 1000);
+    const int x2 = std::clamp(static_cast<int>(std::lround(static_cast<double>(local.right() + 1) * 1000.0 / rw)), x1 + 1, 1000);
+    const int y2 = std::clamp(static_cast<int>(std::lround(static_cast<double>(local.bottom() + 1) * 1000.0 / rh)), y1 + 1, 1000);
+    return QRect(QPoint(x1, y1), QPoint(x2, y2));
+}
+
+QString prepareDualImageEditPrompt(const QString& rawPrompt, bool fromVl)
+{
+    const QString trimmed = rawPrompt.trimmed();
+    if (trimmed.isEmpty()) {
+        return {};
+    }
+    const bool alreadyAnchored = trimmed.contains(QStringLiteral("图1")) && trimmed.contains(QStringLiteral("图2"));
+    if (alreadyAnchored) {
+        return trimmed;
+    }
+    if (fromVl) {
+        return QStringLiteral(
+                   "以图1为原图基准，仅对图2红色涂抹标记对应的局部破损区域进行精准修复，"
+                   "图1其余所有未标记区域必须严格保持像素级完全一致。%1")
+            .arg(trimmed);
+    }
+    return QStringLiteral(
+               "以图1为原图基准，仅对图2红色涂抹标记对应的局部区域执行精准修复：%1。"
+               "图1其余所有未标记区域必须严格保持像素级完全一致，修复区自然延续原画纸绢纹理、颗粒质感与墨线笔触。")
+        .arg(trimmed);
+}
+
+void appendDebugLogLine(const QString& debugDir, const QString& text)
+{
+    if (debugDir.isEmpty()) {
+        return;
+    }
+    QFile f(QDir(debugDir).filePath(QStringLiteral("04_request_and_prompt.txt")));
+    if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        f.write(text.toUtf8());
+        f.write("\n");
+    }
 }
 
 bool isCurrentProcessLowIntegrity()
@@ -286,6 +508,7 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
 
     m_colorService = new editor::ColorService(this);
     m_toolManager = new editor::ToolManager(this);
+    m_aiPromptProvider = new ai::OnlineApiRestorePromptProvider(this);
     m_aiProvider = new ai::OnlineApiRestorationProvider(this);
 
     editor::registerDefaultEditorTools(*m_toolManager);
@@ -563,6 +786,10 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
     syncAutoColorUi();
     syncColorGradingUi();
 
+    connect(m_aiPromptProvider, &ai::IRestorePromptProvider::progressChanged,
+            this, &PaintingRestoreWorkspace::onAiPromptProgress);
+    connect(m_aiPromptProvider, &ai::IRestorePromptProvider::completed,
+            this, &PaintingRestoreWorkspace::onAiPromptCompleted);
     connect(m_aiProvider, &ai::IAiRestorationProvider::progressChanged,
             this, &PaintingRestoreWorkspace::onAiRestoreProgress);
     connect(m_aiProvider, &ai::IAiRestorationProvider::completed,
@@ -578,14 +805,24 @@ PaintingRestoreWorkspace::~PaintingRestoreWorkspace()
 void PaintingRestoreWorkspace::syncAiSettingsFromStore()
 {
     const core::AppSettingsData settings = core::AppSettings::instance().load();
+    const QString arkKey = settings.arkApiKey.trimmed();
+    m_aiPromptProvider->setConfig(ai::AiRestorePromptConfig{
+        settings.aiPromptApiEndpoint,
+        arkKey,
+        settings.aiPromptModelName,
+        settings.aiTimeoutSeconds * 1000
+    });
     m_aiProvider->setConfig(ai::AiEndpointConfig{
         settings.aiApiEndpoint,
-        settings.aiApiKey,
+        arkKey,
         settings.aiModelName,
         settings.aiTimeoutSeconds * 1000
     });
     if (m_inspector) {
-        m_inspector->setAiConfigSummary(settings.aiModelName, !settings.aiApiKey.trimmed().isEmpty());
+        m_inspector->setAiConfigSummary(
+            settings.aiPromptModelName,
+            settings.aiModelName,
+            !arkKey.isEmpty());
     }
 }
 
@@ -1669,7 +1906,7 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
     QDialog dialog(this);
     dialog.setObjectName(QStringLiteral("aiConfigDialog"));
     dialog.setWindowTitle(QStringLiteral("AI 配置"));
-    dialog.setMinimumWidth(500);
+    dialog.setMinimumWidth(560);
 
     const core::AppSettingsData current = core::AppSettings::instance().load();
 
@@ -1677,25 +1914,59 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
     rootLayout->setContentsMargins(16, 14, 16, 14);
     rootLayout->setSpacing(12);
 
-    // 1. 在线 AI 模型配置分组
-    auto* aiGroup = new QGroupBox(QStringLiteral("在线 AI 模型配置 (qwen-image-3.0-pro)"), &dialog);
+    // 1. 火山引擎方舟 AI 模型配置分组（Seed VL + Seedream 5.5）
+    auto* aiGroup = new QGroupBox(QStringLiteral("火山引擎方舟配置（Seed / Seedream 系列）"), &dialog);
     auto* aiForm = new QFormLayout(aiGroup);
     aiForm->setContentsMargins(12, 14, 12, 12);
     aiForm->setHorizontalSpacing(10);
     aiForm->setVerticalSpacing(10);
 
-    auto* modelEdit = new QLineEdit(current.aiModelName, aiGroup);
-    modelEdit->setObjectName(QStringLiteral("aiSettingsModelEdit"));
-    modelEdit->setPlaceholderText(core::AppSettingsData::defaultAiModelName());
-
-    auto* apiKeyEdit = new QLineEdit(current.aiApiKey, aiGroup);
+    auto* apiKeyEdit = new QLineEdit(current.arkApiKey, aiGroup);
     apiKeyEdit->setObjectName(QStringLiteral("aiSettingsApiKeyEdit"));
     apiKeyEdit->setEchoMode(QLineEdit::PasswordEchoOnEdit);
-    apiKeyEdit->setPlaceholderText(QStringLiteral("sk-xxxxxxxxxxxxxxxx (阿里云百炼 DashScope API Key)"));
+    apiKeyEdit->setPlaceholderText(QStringLiteral("火山方舟 ARK API Key"));
+
+    auto* promptModelCombo = new QComboBox(aiGroup);
+    promptModelCombo->setObjectName(QStringLiteral("aiSettingsPromptModelCombo"));
+    promptModelCombo->setEditable(true);
+    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-1-pro-260915"));
+    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-0-pro-260215"));
+    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-0-lite-260428"));
+    promptModelCombo->addItem(QStringLiteral("doubao-seed-2-0-mini-260428"));
+    promptModelCombo->setCurrentText(current.aiPromptModelName);
+
+    auto* promptEndpointEdit = new QLineEdit(current.aiPromptApiEndpoint, aiGroup);
+    promptEndpointEdit->setObjectName(QStringLiteral("aiSettingsPromptEndpointEdit"));
+    promptEndpointEdit->setPlaceholderText(core::AppSettingsData::defaultAiPromptApiEndpoint());
+
+    auto* modelCombo = new QComboBox(aiGroup);
+    modelCombo->setObjectName(QStringLiteral("aiSettingsModelCombo"));
+    modelCombo->setEditable(true);
+    modelCombo->addItem(QStringLiteral("doubao-seedream-5-5-261028"));
+    modelCombo->addItem(QStringLiteral("doubao-seedream-5-5"));
+    modelCombo->addItem(QStringLiteral("dola-seedream-5-5-261028"));
+    modelCombo->setCurrentText(current.aiModelName);
 
     auto* endpointEdit = new QLineEdit(current.aiApiEndpoint, aiGroup);
     endpointEdit->setObjectName(QStringLiteral("aiSettingsEndpointEdit"));
     endpointEdit->setPlaceholderText(core::AppSettingsData::defaultAiApiEndpoint());
+
+    connect(modelCombo, &QComboBox::currentTextChanged, &dialog, [endpointEdit](const QString& text) {
+        const QString mLower = text.trimmed().toLower();
+        const QString curEp = endpointEdit->text().trimmed();
+        const QString bytePlusEp = QStringLiteral("https://ark.ap-southeast.bytepluses.com/api/v3/images/generations");
+        const bool isDefaultEp = curEp.isEmpty()
+            || curEp == core::AppSettingsData::defaultAiApiEndpoint()
+            || curEp == bytePlusEp;
+        if (!isDefaultEp) {
+            return;
+        }
+        if (mLower.startsWith(QStringLiteral("dola-"))) {
+            endpointEdit->setText(bytePlusEp);
+        } else if (mLower.contains(QStringLiteral("seedream")) || mLower.startsWith(QStringLiteral("doubao-"))) {
+            endpointEdit->setText(core::AppSettingsData::defaultAiApiEndpoint());
+        }
+    });
 
     auto* timeoutSpin = new QSpinBox(aiGroup);
     timeoutSpin->setObjectName(QStringLiteral("aiSettingsTimeoutSpin"));
@@ -1704,24 +1975,33 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
     timeoutSpin->setSuffix(QStringLiteral(" 秒"));
     timeoutSpin->setValue(current.aiTimeoutSeconds);
 
-    auto* resetDefaultBtn = new QPushButton(QStringLiteral("恢复 qwen-image-3.0-pro 默认接口"), aiGroup);
+    auto* resetDefaultBtn = new QPushButton(QStringLiteral("恢复默认配置"), aiGroup);
     resetDefaultBtn->setProperty("role", QStringLiteral("dialogSecondary"));
     resetDefaultBtn->setCursor(Qt::PointingHandCursor);
-    connect(resetDefaultBtn, &QPushButton::clicked, &dialog, [modelEdit, endpointEdit, timeoutSpin]() {
-        modelEdit->setText(core::AppSettingsData::defaultAiModelName());
-        endpointEdit->setText(core::AppSettingsData::defaultAiApiEndpoint());
-        timeoutSpin->setValue(120);
-    });
+    connect(
+        resetDefaultBtn,
+        &QPushButton::clicked,
+        &dialog,
+        [promptModelCombo, promptEndpointEdit, modelCombo, endpointEdit, timeoutSpin]() {
+            promptModelCombo->setCurrentText(core::AppSettingsData::defaultAiPromptModelName());
+            promptEndpointEdit->setText(core::AppSettingsData::defaultAiPromptApiEndpoint());
+            modelCombo->setCurrentText(core::AppSettingsData::defaultAiModelName());
+            endpointEdit->setText(core::AppSettingsData::defaultAiApiEndpoint());
+            timeoutSpin->setValue(120);
+        });
 
     auto* noteLbl = new QLabel(
-        QStringLiteral("默认对接阿里云百炼 DashScope 的 qwen-image-3.0-pro 模型；如使用专属业务空间域名，可修改上方接口地址。"),
+        QStringLiteral("书画「AI 自动修复」统一使用火山引擎方舟 Seed / Seedream 系列模型：留空提示词时先由 VL 模型分析画面生成修复指令，"
+                       "再交由 Seedream 执行修复；手动填写提示词则直接修复。全应用共用同一个火山方舟 ARK API Key。"),
         aiGroup);
     noteLbl->setObjectName(QStringLiteral("aiConfigNoteLabel"));
     noteLbl->setWordWrap(true);
 
-    aiForm->addRow(QStringLiteral("AI 模型名称："), modelEdit);
-    aiForm->addRow(QStringLiteral("DashScope API Key："), apiKeyEdit);
-    aiForm->addRow(QStringLiteral("API 接口地址："), endpointEdit);
+    aiForm->addRow(QStringLiteral("火山方舟 API Key："), apiKeyEdit);
+    aiForm->addRow(QStringLiteral("提示词 VL 模型："), promptModelCombo);
+    aiForm->addRow(QStringLiteral("VL 接口地址："), promptEndpointEdit);
+    aiForm->addRow(QStringLiteral("图像修复模型："), modelCombo);
+    aiForm->addRow(QStringLiteral("修复接口地址："), endpointEdit);
     aiForm->addRow(QStringLiteral("请求超时时间："), timeoutSpin);
     aiForm->addRow(QString(), resetDefaultBtn);
     aiForm->addRow(noteLbl);
@@ -1785,7 +2065,7 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
             color: #9A9A9A;
             font-size: 11px;
         }
-        QLineEdit, QSpinBox {
+        QLineEdit, QSpinBox, QComboBox {
             background-color: #222222;
             color: #E6E6E6;
             border: 1px solid #4E4E4E;
@@ -1794,8 +2074,13 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
             font-size: 12px;
             selection-background-color: #3E5A78;
         }
-        QLineEdit:focus, QSpinBox:focus {
+        QLineEdit:focus, QSpinBox:focus, QComboBox:focus {
             border: 1px solid #5294E2;
+        }
+        QComboBox QAbstractItemView {
+            background-color: #222222;
+            color: #E6E6E6;
+            selection-background-color: #3E5A78;
         }
         QPushButton[role="dialogPrimary"] {
             background-color: #3E5A78;
@@ -1825,30 +2110,63 @@ void PaintingRestoreWorkspace::onOpenPreferencesDialog()
 
     if (dialog.exec() == QDialog::Accepted) {
         core::AppSettingsData next = current;
+        next.arkApiKey = apiKeyEdit->text().trimmed();
+        next.aiPromptApiEndpoint = promptEndpointEdit->text().trimmed().isEmpty()
+            ? core::AppSettingsData::defaultAiPromptApiEndpoint()
+            : promptEndpointEdit->text().trimmed();
+        next.aiPromptModelName = promptModelCombo->currentText().trimmed().isEmpty()
+            ? core::AppSettingsData::defaultAiPromptModelName()
+            : promptModelCombo->currentText().trimmed();
         next.aiApiEndpoint = endpointEdit->text().trimmed().isEmpty()
             ? core::AppSettingsData::defaultAiApiEndpoint()
             : endpointEdit->text().trimmed();
-        next.aiApiKey = apiKeyEdit->text().trimmed();
-        next.aiModelName = modelEdit->text().trimmed().isEmpty()
+        next.aiModelName = modelCombo->currentText().trimmed().isEmpty()
             ? core::AppSettingsData::defaultAiModelName()
-            : modelEdit->text().trimmed();
+            : modelCombo->currentText().trimmed();
         next.aiTimeoutSeconds = timeoutSpin->value();
         next.memoryBudgetMb = memSpin->value();
         core::AppSettings::instance().save(next);
-
-        m_aiProvider->setConfig(ai::AiEndpointConfig{
-            next.aiApiEndpoint,
-            next.aiApiKey,
-            next.aiModelName,
-            next.aiTimeoutSeconds * 1000
-        });
-        m_inspector->setAiConfigSummary(next.aiModelName, !next.aiApiKey.isEmpty());
+        syncAiSettingsFromStore();
     }
+}
+
+bool PaintingRestoreWorkspace::isAiRestorePipelineBusy() const
+{
+    const bool vlBusy = m_aiPromptProvider && m_aiPromptProvider->isBusy();
+    const bool editBusy = m_aiProvider && m_aiProvider->isBusy();
+    return vlBusy || editBusy;
+}
+
+void PaintingRestoreWorkspace::dispatchAiRestoreStage2(const QString& prompt)
+{
+    if (!m_pendingAiJob.active || m_pendingAiJob.roiImageBytes.isEmpty()) {
+        onCancelAiRestore();
+        return;
+    }
+
+    const QString finalPrompt = prepareDualImageEditPrompt(prompt, m_pendingAiJob.usedVlPrompt);
+    appendDebugLogLine(
+        m_pendingAiJob.debugDumpDir,
+        QStringLiteral("[Stage2 Seedream Prompt]\n%1\n").arg(finalPrompt));
+
+    ai::AiRestoreRequest req;
+    req.roiImagePng = std::move(m_pendingAiJob.roiImageBytes);
+    req.roiImageMimeType = m_pendingAiJob.roiImageMime;
+    m_pendingAiJob.roiImageBytes.clear();
+    req.maskImagePng = std::move(m_pendingAiJob.markedImageBytes);
+    req.maskImageMimeType = m_pendingAiJob.markedImageMime;
+    m_pendingAiJob.markedImageBytes.clear();
+    req.roiBounds = m_pendingAiJob.roiCanvasRect;
+    req.apiImageSize = m_pendingAiJob.apiImageSize;
+    req.prompt = finalPrompt;
+    req.strength = 0.85f;
+
+    m_aiProvider->submitRestore(req);
 }
 
 void PaintingRestoreWorkspace::onExecuteAiRestore()
 {
-    if (!m_document || !m_aiProvider || m_aiProvider->isBusy()) {
+    if (!m_document || !m_aiProvider || !m_aiPromptProvider || isAiRestorePipelineBusy()) {
         return;
     }
 
@@ -1883,6 +2201,33 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
         return;
     }
 
+    const QString userPrompt = aiTool->customPrompt().trimmed();
+    const bool needVlPrompt = userPrompt.isEmpty();
+
+    auto isLocalHost = [](const QString& endpointUrl) {
+        const QString hostLower = QUrl(endpointUrl.trimmed()).host().trimmed().toLower();
+        return hostLower == QStringLiteral("127.0.0.1")
+            || hostLower == QStringLiteral("localhost")
+            || hostLower == QStringLiteral("::1");
+    };
+
+    const ai::AiEndpointConfig editCfg = m_aiProvider->config();
+    if (editCfg.apiKey.trimmed().isEmpty() && !isLocalHost(editCfg.endpointUrl)) {
+        const QString msg = QStringLiteral("请先在「AI 配置」中填写火山方舟 ARK API Key");
+        aiTool->setStatusHint(msg);
+        m_inspector->setAiStatusMessage(msg, true);
+        return;
+    }
+    if (needVlPrompt) {
+        const ai::AiRestorePromptConfig promptCfg = m_aiPromptProvider->config();
+        if (promptCfg.apiKey.trimmed().isEmpty() && !isLocalHost(promptCfg.endpointUrl)) {
+            const QString msg = QStringLiteral("请先在「AI 配置」中填写火山方舟 ARK API Key");
+            aiTool->setStatusHint(msg);
+            m_inspector->setAiStatusMessage(msg, true);
+            return;
+        }
+    }
+
     const QRect canvasRect(QPoint(0, 0), m_document->canvasSize());
     const QRect maskBounds = aiTool->maskBounds().intersected(canvasRect);
     auto maskSnapshot = aiTool->maskDeviceSnapshot();
@@ -1890,7 +2235,7 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
         return;
     }
 
-    // 自动扩大涂抹区域上下文视野，保留充足周边画面细节供大模型理解构图与纹理
+    // 自动扩大涂抹区域上下文视野，保留充足周边画面细节供模型理解构图与纹理
     const QRect roiRect = editor::AiRestoreTool::computeExpandedContextRoi(maskBounds, m_document->canvasSize());
     if (roiRect.isEmpty()) {
         return;
@@ -1909,11 +2254,11 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
         return;
     }
 
-    const QSize apiSize = computeQwenApiImageSize(roiRect.size());
+    const QSize apiSize = computeSeedreamApiImageSize(roiRect.size());
 
-    // 仅发送单张自动扩边后的原图局部 ROI（不附带额外蒙版图），融合回画布时仍严格按涂抹蒙版精准融合
-    QImage roiImg(roiRect.size(), QImage::Format_RGB888);
-    roiImg.fill(QColor(245, 240, 228));
+    // 1) 提取原生 1:1 局部画布上下文，并使用 Lanczos4(放大) / Area(缩小) 转换至 API 尺寸（若已 1:1 则零重采样）
+    QImage origRoiImg(roiRect.size(), QImage::Format_RGB888);
+    origRoiImg.fill(QColor(245, 240, 228));
     {
         const QImage premul(
             origComp.pixels.data(),
@@ -1921,24 +2266,59 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
             origComp.height(),
             origComp.bytesPerLine(),
             QImage::Format_RGBA8888_Premultiplied);
-        QPainter p(&roiImg);
+        QPainter p(&origRoiImg);
         p.drawImage(0, 0, premul);
     }
-    if (roiImg.size() != apiSize) {
-        roiImg = roiImg.scaled(apiSize, Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+
+    const QImage apiCleanImg = (origRoiImg.size() == apiSize)
+        ? origRoiImg
+        : resizeImageHighQuality(origRoiImg, apiSize).convertToFormat(QImage::Format_RGB888);
+
+    // 2) 生成同构图双图视觉标记图（图2：半透明亮洋红涂抹 + 细轮廓框），精准向 VL 与 Seedream 5.5 锁定待修区
+    const QImage apiMarkedImg = buildVisualMarkedOverlayImage(apiCleanImg, *maskSnapshot, roiRect);
+    const QRect normMaskBox = computeNormalizedMaskBox1000(maskBounds, roiRect);
+
+    // 3) 优先编码无损 PNG（单图 >7MB 时才回退 Q96 JPEG，避免 3K 噪点古画触发方舟体积上限）
+    constexpr int kSeedreamMaxImageBytes = 7 * 1024 * 1024;
+    QString roiMime = QStringLiteral("image/png");
+    QByteArray roiPayload = encodeImageForArkPayload(apiCleanImg, kSeedreamMaxImageBytes, &roiMime);
+    QString markedMime = QStringLiteral("image/png");
+    QByteArray markedPayload = encodeImageForArkPayload(apiMarkedImg, kSeedreamMaxImageBytes, &markedMime);
+
+    // 4) 若开启调试环境变量 YUNHUA_AI_DEBUG_DIR，自动落盘全链路中间图与提示词以便核验
+    QString debugDumpDir;
+    const QString debugRoot = qEnvironmentVariable("YUNHUA_AI_DEBUG_DIR").trimmed();
+    if (!debugRoot.isEmpty()) {
+        const QString stamp = QDateTime::currentDateTime().toString(QStringLiteral("yyyyMMdd_HHmmss_zzz"));
+        QDir dir(debugRoot);
+        const QString subName = QStringLiteral("painting_%1").arg(stamp);
+        if (dir.mkpath(subName)) {
+            debugDumpDir = dir.filePath(subName);
+            origRoiImg.save(QDir(debugDumpDir).filePath(QStringLiteral("01_orig_roi.png")), "PNG");
+            apiCleanImg.save(QDir(debugDumpDir).filePath(QStringLiteral("02_api_clean_roi.png")), "PNG");
+            apiMarkedImg.save(QDir(debugDumpDir).filePath(QStringLiteral("03_api_marked_roi.png")), "PNG");
+            appendDebugLogLine(
+                debugDumpDir,
+                QStringLiteral("canvas=%1x%2 | roi=(%3,%4 %5x%6) | mask=(%7,%8 %9x%10) | normBox1000=[%11,%12,%13,%14] | apiSize=%15x%16 | needVl=%17\n")
+                    .arg(m_document->canvasSize().width())
+                    .arg(m_document->canvasSize().height())
+                    .arg(roiRect.left()).arg(roiRect.top()).arg(roiRect.width()).arg(roiRect.height())
+                    .arg(maskBounds.left()).arg(maskBounds.top()).arg(maskBounds.width()).arg(maskBounds.height())
+                    .arg(normMaskBox.left()).arg(normMaskBox.top()).arg(normMaskBox.right()).arg(normMaskBox.bottom())
+                    .arg(apiSize.width()).arg(apiSize.height())
+                    .arg(needVlPrompt ? 1 : 0));
+        }
     }
 
-    QByteArray roiPng;
-    {
-        QBuffer buf(&roiPng);
-        buf.open(QIODevice::WriteOnly);
-        roiImg.save(&buf, "PNG");
-    }
-
-    const ai::AiEndpointConfig cfg = m_aiProvider->config();
-    const QString modelName = cfg.model.trimmed().isEmpty()
+    const QString modelName = editCfg.model.trimmed().isEmpty()
         ? core::AppSettingsData::defaultAiModelName()
-        : cfg.model.trimmed();
+        : editCfg.model.trimmed();
+
+    // 当未显式设置羽化时，按涂抹尺寸自动给 2..8px 柔和羽化，杜绝硬边贴图感
+    const int toolFeather = aiTool->featherRadius();
+    const int effectiveFeather = (toolFeather > 0)
+        ? toolFeather
+        : std::clamp(std::min(maskBounds.width(), maskBounds.height()) / 10, 2, 8);
 
     m_pendingAiJob = PendingAiJob{
         true,
@@ -1947,32 +2327,72 @@ void PaintingRestoreWorkspace::onExecuteAiRestore()
         std::move(maskSnapshot),
         aiTool->outputToNewLayer(),
         static_cast<float>(aiTool->opacity()) / 100.0f,
-        aiTool->featherRadius(),
+        effectiveFeather,
         aiTool->seamlessColorMatch(),
         modelName,
         m_document->canvasSize(),
+        apiSize,
+        std::move(roiPayload),
+        roiMime,
+        std::move(markedPayload),
+        markedMime,
+        normMaskBox,
+        needVlPrompt,
+        debugDumpDir,
     };
 
-    const QString userPrompt = aiTool->customPrompt().trimmed();
-    ai::AiRestoreRequest req;
-    req.roiImagePng = std::move(roiPng);
-    req.roiBounds = roiRect;
-    req.apiImageSize = apiSize;
-    req.prompt = userPrompt.isEmpty()
-        ? QStringLiteral("将图片中的残缺、破损的部分进行修复")
-        : userPrompt;
-    req.strength = 0.85f;
+    // 手动填写了提示词 -> 直接跳过 VL 模型，携双图标记提交给 Seedream 执行精准局部修复
+    if (!needVlPrompt) {
+        const QString startText = QStringLiteral("正在提交局部修复区域至 %1...").arg(modelName);
+        aiTool->setBusyState(true, startText);
+        m_inspector->setAiBusyState(true, 5, startText);
+        dispatchAiRestoreStage2(userPrompt);
+        return;
+    }
 
-    const QString startText = QStringLiteral("正在提交修复区域至 %1...").arg(modelName);
+    // 留空提示词 -> 步骤 1/2：将「干净原画(图1) + 红色涂抹标记图(图2) + 归一化坐标」提交给 VL 生成局部修补指令
+    QImage vlCleanImg = apiCleanImg;
+    QImage vlMarkedImg = apiMarkedImg;
+    const int apiMaxSide = std::max(apiCleanImg.width(), apiCleanImg.height());
+    if (apiMaxSide > 1536) {
+        const double s = 1536.0 / static_cast<double>(apiMaxSide);
+        const QSize vlSize(
+            std::max(64, static_cast<int>(std::lround(apiCleanImg.width() * s))),
+            std::max(64, static_cast<int>(std::lround(apiCleanImg.height() * s))));
+        vlCleanImg = resizeImageHighQuality(apiCleanImg, vlSize).convertToFormat(QImage::Format_RGB888);
+        vlMarkedImg = resizeImageHighQuality(apiMarkedImg, vlSize).convertToFormat(QImage::Format_RGB888);
+    }
+
+    constexpr int kVlMaxImageBytes = 4 * 1024 * 1024;
+    QString vlCleanMime = QStringLiteral("image/png");
+    QByteArray vlCleanBytes = encodeImageForArkPayload(vlCleanImg, kVlMaxImageBytes, &vlCleanMime);
+    QString vlMarkedMime = QStringLiteral("image/png");
+    QByteArray vlMarkedBytes = encodeImageForArkPayload(vlMarkedImg, kVlMaxImageBytes, &vlMarkedMime);
+
+    const QString startText = QStringLiteral("步骤 1/2：正在调用 VL 模型分析涂抹破损区域并生成局部修补指令...");
     aiTool->setBusyState(true, startText);
-    m_inspector->setAiBusyState(true, 5, startText);
+    m_inspector->setAiBusyState(true, 6, startText);
 
-    m_aiProvider->submitRestore(req);
+    ai::AiRestorePromptRequest promptReq;
+    promptReq.imageBytes = std::move(vlCleanBytes);
+    promptReq.mimeType = vlCleanMime;
+    promptReq.markedImageBytes = std::move(vlMarkedBytes);
+    promptReq.markedMimeType = vlMarkedMime;
+    promptReq.scene = ai::RestorePromptScene::LocalInpaint;
+    promptReq.normalizedMaskBox1000 = normMaskBox;
+    m_aiPromptProvider->submitGeneratePrompt(promptReq);
 }
 
 void PaintingRestoreWorkspace::onCancelAiRestore()
 {
     m_pendingAiJob.active = false;
+    m_pendingAiJob.roiImageBytes.clear();
+    m_pendingAiJob.markedImageBytes.clear();
+    m_pendingAiJob.usedVlPrompt = false;
+    m_pendingAiJob.debugDumpDir.clear();
+    if (m_aiPromptProvider && m_aiPromptProvider->isBusy()) {
+        m_aiPromptProvider->cancelCurrent();
+    }
     if (m_aiProvider && m_aiProvider->isBusy()) {
         m_aiProvider->cancelCurrent();
     }
@@ -1984,16 +2404,93 @@ void PaintingRestoreWorkspace::onCancelAiRestore()
     }
 }
 
+void PaintingRestoreWorkspace::onAiPromptProgress(int percent, const QString& statusText)
+{
+    if (!m_pendingAiJob.active) {
+        return;
+    }
+    const int mappedPct = 6 + (std::clamp(percent, 0, 100) * 34) / 100;
+    const QString text = statusText.trimmed().isEmpty()
+        ? QStringLiteral("步骤 1/2：正在分析画面并生成修复提示词...")
+        : QStringLiteral("步骤 1/2：%1").arg(statusText.trimmed());
+    if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
+        aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(text).arg(mappedPct));
+    }
+    if (m_inspector) {
+        m_inspector->setAiBusyState(true, mappedPct, text);
+    }
+}
+
+void PaintingRestoreWorkspace::onAiPromptCompleted(const ai::AiRestorePromptResult& result)
+{
+    if (!m_pendingAiJob.active) {
+        return;
+    }
+    auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
+
+    if (result.cancelled) {
+        m_pendingAiJob.active = false;
+        m_pendingAiJob.roiImageBytes.clear();
+        m_pendingAiJob.markedImageBytes.clear();
+        m_pendingAiJob.usedVlPrompt = false;
+        m_pendingAiJob.debugDumpDir.clear();
+        if (aiTool) aiTool->setBusyState(false);
+        if (m_inspector) m_inspector->setAiBusyState(false);
+        return;
+    }
+
+    if (!result.ok || result.generatedPrompt.trimmed().isEmpty()) {
+        m_pendingAiJob.active = false;
+        m_pendingAiJob.roiImageBytes.clear();
+        m_pendingAiJob.markedImageBytes.clear();
+        m_pendingAiJob.usedVlPrompt = false;
+        m_pendingAiJob.debugDumpDir.clear();
+        const QString err = result.errorMessage.trimmed().isEmpty()
+            ? QStringLiteral("生成修复提示词失败，请检查网络与 AI 配置后重试")
+            : QStringLiteral("生成修复提示词失败：%1").arg(result.errorMessage.trimmed());
+        if (aiTool) {
+            aiTool->setBusyState(false);
+            aiTool->setStatusHint(err);
+        }
+        if (m_inspector) {
+            m_inspector->setAiBusyState(false);
+            m_inspector->setAiStatusMessage(err, true);
+        }
+        return;
+    }
+
+    appendDebugLogLine(
+        m_pendingAiJob.debugDumpDir,
+        QStringLiteral("[Stage1 VL Prompt (%1)]\n%2\n").arg(result.modelName, result.generatedPrompt.trimmed()));
+
+    const QString stage2Text = QStringLiteral("步骤 2/2：修复提示词已生成，正在提交 %1 修复...")
+                                   .arg(m_pendingAiJob.modelName);
+    if (aiTool) {
+        aiTool->setBusyState(true, stage2Text);
+    }
+    if (m_inspector) {
+        m_inspector->setAiBusyState(true, 45, stage2Text);
+    }
+    dispatchAiRestoreStage2(result.generatedPrompt.trimmed());
+}
+
 void PaintingRestoreWorkspace::onAiRestoreProgress(int percent, const QString& statusText)
 {
     if (!m_pendingAiJob.active) {
         return;
     }
+    const int clampedPct = std::clamp(percent, 0, 100);
+    const int displayPct = m_pendingAiJob.usedVlPrompt
+        ? (45 + (clampedPct * 54) / 100)
+        : clampedPct;
+    const QString displayText = (m_pendingAiJob.usedVlPrompt && !statusText.trimmed().isEmpty())
+        ? QStringLiteral("步骤 2/2：%1").arg(statusText.trimmed())
+        : statusText;
     if (auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore))) {
-        aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(statusText).arg(percent));
+        aiTool->setBusyState(true, QStringLiteral("%1 (%2%)").arg(displayText).arg(displayPct));
     }
     if (m_inspector) {
-        m_inspector->setAiBusyState(true, percent, statusText);
+        m_inspector->setAiBusyState(true, displayPct, displayText);
     }
 }
 
@@ -2001,6 +2498,10 @@ void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& r
 {
     const PendingAiJob job = m_pendingAiJob;
     m_pendingAiJob.active = false;
+    m_pendingAiJob.roiImageBytes.clear();
+    m_pendingAiJob.markedImageBytes.clear();
+    m_pendingAiJob.usedVlPrompt = false;
+    m_pendingAiJob.debugDumpDir.clear();
 
     auto* aiTool = dynamic_cast<editor::AiRestoreTool*>(m_toolManager->tool(editor::ToolId::AiAutoRestore));
     if (aiTool) {
@@ -2039,11 +2540,26 @@ void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& r
         return;
     }
 
-    if (restoredImg.size() != job.roiCanvasRect.size()) {
-        restoredImg = restoredImg.scaled(
-            job.roiCanvasRect.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation);
+    if (!job.debugDumpDir.isEmpty()) {
+        restoredImg.save(QDir(job.debugDumpDir).filePath(QStringLiteral("05_seedream_raw.png")), "PNG");
     }
-    const QImage premul = restoredImg.convertToFormat(QImage::Format_RGBA8888_Premultiplied);
+
+    // 使用 OpenCV Area(缩小) / Lanczos4(放大) 还原至画布 ROI 原生分辨率（若已 1:1 则零缩放）
+    const QImage premul = resizeImageHighQuality(restoredImg, job.roiCanvasRect.size());
+    if (premul.isNull()) {
+        const QString err = QStringLiteral("重采样 AI 修复结果图像失败");
+        if (aiTool) {
+            aiTool->setStatusHint(err);
+        }
+        if (m_inspector) {
+            m_inspector->setAiStatusMessage(err, true);
+        }
+        return;
+    }
+
+    if (!job.debugDumpDir.isEmpty()) {
+        premul.save(QDir(job.debugDumpDir).filePath(QStringLiteral("06_resized_to_roi.png")), "PNG");
+    }
 
     const bool applied = m_document->applyAiRestoredPatch(
         job.roiCanvasRect,
@@ -2066,6 +2582,24 @@ void PaintingRestoreWorkspace::onAiRestoreCompleted(const ai::AiRestoreResult& r
             m_inspector->setAiStatusMessage(err, true);
         }
         return;
+    }
+
+    if (!job.debugDumpDir.isEmpty()) {
+        const doc::CompositeBuffer afterComp = m_document->projection()->compositeSampleRegion(
+            *m_document,
+            doc::SampleScope::AllLayers,
+            m_document->activeGroupId(),
+            m_document->activeLayerId(),
+            job.roiCanvasRect);
+        if (!afterComp.isEmpty()) {
+            const QImage afterImg(
+                afterComp.pixels.data(),
+                afterComp.width(),
+                afterComp.height(),
+                afterComp.bytesPerLine(),
+                QImage::Format_RGBA8888_Premultiplied);
+            afterImg.save(QDir(job.debugDumpDir).filePath(QStringLiteral("07_final_blended_roi.png")), "PNG");
+        }
     }
 
     // 融合成功后自动清空红色涂抹预览蒙版，立即可见无缝修复效果

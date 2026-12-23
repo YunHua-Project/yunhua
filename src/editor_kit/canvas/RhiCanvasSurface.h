@@ -18,6 +18,7 @@ class Document;
 
 namespace yh::editor {
 
+class ICanvasSceneAdapter;
 class ToolManager;
 
 // Qt 6.8 原生 QRhiWidget GPU 画布渲染面（Windows 默认 Direct3D 11；消费多线程合成 Mipmap 金字塔）
@@ -28,6 +29,7 @@ public:
     explicit RhiCanvasSurface(QWidget* parent = nullptr);
 
     void setDocument(doc::Document* document);
+    void setSceneAdapter(ICanvasSceneAdapter* adapter);
     void setToolManager(ToolManager* toolManager);
     ViewportTransform* viewportTransform() noexcept { return &m_transform; }
     const ViewportTransform* viewportTransform() const noexcept { return &m_transform; }
@@ -70,6 +72,7 @@ private:
 
     ViewportTransform m_transform;
     doc::Document* m_document = nullptr;
+    ICanvasSceneAdapter* m_sceneAdapter = nullptr;
     ToolManager* m_toolManager = nullptr;
     QImage m_baseFrameBuffer;
     QImage m_frameBuffer;

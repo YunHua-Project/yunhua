@@ -13,6 +13,7 @@ namespace yh::io {
 namespace format_v2 {
 
 inline constexpr std::array<std::uint8_t, 8> kHeaderMagic = {'Y', 'H', 'P', 'J', '\r', '\n', 0x1A, '\n'};
+inline constexpr std::array<std::uint8_t, 8> kBookHeaderMagic = {'Y', 'H', 'B', 'K', '\r', '\n', 0x1A, '\n'};
 inline constexpr std::array<std::uint8_t, 8> kFooterMagic = {'Y', 'H', 'F', 'T', 'R', 0x00, 0x00, 0x00};
 
 inline constexpr std::uint16_t kFormatMajor = 2;
@@ -123,10 +124,12 @@ inline std::uint64_t getU64(const std::uint8_t* p) noexcept
     return v;
 }
 
-inline std::array<std::uint8_t, kHeaderBytes> serializeHeader(const FileHeaderV2& h) noexcept
+inline std::array<std::uint8_t, kHeaderBytes> serializeHeaderWithMagic(
+    const FileHeaderV2& h,
+    const std::array<std::uint8_t, 8>& magic) noexcept
 {
     std::array<std::uint8_t, kHeaderBytes> buf{};
-    std::memcpy(buf.data(), kHeaderMagic.data(), 8);
+    std::memcpy(buf.data(), magic.data(), 8);
     putU16(buf.data() + 8, h.formatMajor);
     putU16(buf.data() + 10, h.formatMinor);
     putU32(buf.data() + 12, h.headerFlags);
@@ -141,12 +144,21 @@ inline std::array<std::uint8_t, kHeaderBytes> serializeHeader(const FileHeaderV2
     return buf;
 }
 
-inline bool deserializeHeader(const std::uint8_t* buf, std::size_t size, FileHeaderV2& out) noexcept
+inline std::array<std::uint8_t, kHeaderBytes> serializeHeader(const FileHeaderV2& h) noexcept
+{
+    return serializeHeaderWithMagic(h, kHeaderMagic);
+}
+
+inline bool deserializeHeaderWithMagic(
+    const std::uint8_t* buf,
+    std::size_t size,
+    FileHeaderV2& out,
+    const std::array<std::uint8_t, 8>& expectedMagic) noexcept
 {
     if (!buf || size < kHeaderBytes) {
         return false;
     }
-    if (std::memcmp(buf, kHeaderMagic.data(), 8) != 0) {
+    if (std::memcmp(buf, expectedMagic.data(), 8) != 0) {
         return false;
     }
     const std::uint32_t storedCrc = getU32(buf + 60);
@@ -165,6 +177,11 @@ inline bool deserializeHeader(const std::uint8_t* buf, std::size_t size, FileHea
     out.reserved = getU32(buf + 56);
     out.headerCrc32 = storedCrc;
     return out.formatMajor == kFormatMajor;
+}
+
+inline bool deserializeHeader(const std::uint8_t* buf, std::size_t size, FileHeaderV2& out) noexcept
+{
+    return deserializeHeaderWithMagic(buf, size, out, kHeaderMagic);
 }
 
 inline std::array<std::uint8_t, kFooterBytes> serializeFooter(const CommitFooterV2& f) noexcept

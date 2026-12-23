@@ -9,6 +9,7 @@ class Document;
 
 namespace yh::editor {
 
+class ICanvasSceneAdapter;
 class RhiCanvasSurface;
 class ToolManager;
 class ViewportHudWidget;
@@ -22,6 +23,7 @@ public:
     explicit CanvasViewport(QWidget* parent = nullptr);
 
     void setDocument(doc::Document* document);
+    void setSceneAdapter(ICanvasSceneAdapter* adapter);
     void setToolManager(ToolManager* toolManager);
 
     ViewportTransform* viewportTransform() const;
@@ -39,6 +41,7 @@ public:
 
 signals:
     void imageFileDropped(const QString& filePath);
+    void imageFilesDropped(const QStringList& filePaths);
     void canvasColorSampled(const QPointF& canvasPos, Qt::KeyboardModifiers mods, bool isDrag);
 
 protected:
@@ -53,6 +56,7 @@ private:
     RhiCanvasSurface* m_surface = nullptr;
     ViewportHudWidget* m_hud = nullptr;
     doc::Document* m_document = nullptr;
+    ICanvasSceneAdapter* m_sceneAdapter = nullptr;
 };
 
 } // namespace yh::editor

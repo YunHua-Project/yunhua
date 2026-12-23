@@ -13,6 +13,8 @@ add_library(yunhua_io STATIC
     ProjectFormatV2.h
     ProjectSerializer.h
     ProjectSerializer.cpp
+    BookProjectSerializer.h
+    BookProjectSerializer.cpp
 )
 
 target_include_directories(yunhua_io
@@ -23,6 +25,7 @@ target_include_directories(yunhua_io
 target_link_libraries(yunhua_io
     PUBLIC
         yunhua_doc
+        yunhua_book
         Qt6::Gui
         yunhua_compile_options
     PRIVATE

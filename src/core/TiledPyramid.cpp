@@ -1,6 +1,8 @@
 #include "core/TiledPyramid.h"
 
 #include <algorithm>
+#include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -292,18 +294,157 @@ void TiledPyramid::renderFastThumbnailRgba8(
         return;
     }
 
-    // 优先使用最小金字塔层（<= 256px，仅十余个分块），耗时 < 0.05ms 且自带抗锯齿
-    const std::size_t smallestIdx = m_levels.size() - 1;
-    const QSize sampleSize = (smallestIdx > 0 && m_levelSizes[smallestIdx].isValid())
-        ? m_levelSizes[smallestIdx]
-        : canvasSize;
+    // 选择满足 >= thumbSize 的最粗金字塔层（避免误采 <=32px 顶层导致严重马赛克模糊），
+    // 再用精确面积加权盒式滤波（INTER_AREA）或双线性插值重采样至目标缩略图尺寸。
+    std::size_t bestIdx = 0;
+    for (std::size_t i = 1; i < m_levels.size(); ++i) {
+        const QSize sz = m_levelSizes[i];
+        if (!sz.isValid() || sz.isEmpty()) {
+            break;
+        }
+        if (sz.width() >= thumbWidth && sz.height() >= thumbHeight) {
+            bestIdx = i;
+        } else {
+            break;
+        }
+    }
 
-    m_levels[smallestIdx]->renderThumbnailRgba8(
-        QRect(QPoint(0, 0), sampleSize),
-        thumbWidth,
-        thumbHeight,
-        dstRgba8,
-        dstStrideBytes);
+    const QSize sampleSize = (bestIdx > 0 && m_levelSizes[bestIdx].isValid() && !m_levelSizes[bestIdx].isEmpty())
+        ? m_levelSizes[bestIdx]
+        : canvasSize;
+    if (!sampleSize.isValid() || sampleSize.isEmpty()) {
+        return;
+    }
+
+    const int sw = sampleSize.width();
+    const int sh = sampleSize.height();
+    const std::int64_t samplePixels = static_cast<std::int64_t>(sw) * static_cast<std::int64_t>(sh);
+    if (samplePixels > 4LL * 1024LL * 1024LL) {
+        m_levels[bestIdx]->renderThumbnailRgba8(
+            QRect(QPoint(0, 0), sampleSize),
+            thumbWidth,
+            thumbHeight,
+            dstRgba8,
+            dstStrideBytes);
+        return;
+    }
+
+    const int srcStride = sw * 4;
+    std::vector<std::uint8_t> src(static_cast<std::size_t>(sh) * static_cast<std::size_t>(srcStride), 0);
+    m_levels[bestIdx]->readRect(QRect(0, 0, sw, sh), src.data(), srcStride);
+
+    if (sw == thumbWidth && sh == thumbHeight) {
+        for (int y = 0; y < thumbHeight; ++y) {
+            std::memcpy(
+                dstRgba8 + static_cast<std::ptrdiff_t>(y) * dstStrideBytes,
+                src.data() + static_cast<std::ptrdiff_t>(y) * srcStride,
+                static_cast<std::size_t>(thumbWidth) * 4U);
+        }
+        return;
+    }
+
+    const double scaleX = static_cast<double>(sw) / static_cast<double>(thumbWidth);
+    const double scaleY = static_cast<double>(sh) / static_cast<double>(thumbHeight);
+
+    if (sw >= thumbWidth && sh >= thumbHeight) {
+        // 精确像素面积平均降采样（INTER_AREA）：细密古籍笔画清晰抗锯齿且无模糊重影
+        for (int ty = 0; ty < thumbHeight; ++ty) {
+            const double sy0 = static_cast<double>(ty) * scaleY;
+            const double sy1 = std::min(static_cast<double>(sh), static_cast<double>(ty + 1) * scaleY);
+            const int iy0 = std::clamp(static_cast<int>(std::floor(sy0)), 0, sh - 1);
+            const int iy1 = std::clamp(static_cast<int>(std::ceil(sy1)) - 1, iy0, sh - 1);
+
+            std::uint8_t* dstRow = dstRgba8 + static_cast<std::ptrdiff_t>(ty) * dstStrideBytes;
+            for (int tx = 0; tx < thumbWidth; ++tx) {
+                const double sx0 = static_cast<double>(tx) * scaleX;
+                const double sx1 = std::min(static_cast<double>(sw), static_cast<double>(tx + 1) * scaleX);
+                const int ix0 = std::clamp(static_cast<int>(std::floor(sx0)), 0, sw - 1);
+                const int ix1 = std::clamp(static_cast<int>(std::ceil(sx1)) - 1, ix0, sw - 1);
+
+                double sumR = 0.0;
+                double sumG = 0.0;
+                double sumB = 0.0;
+                double sumA = 0.0;
+                double sumW = 0.0;
+
+                for (int iy = iy0; iy <= iy1; ++iy) {
+                    const double wy = std::min(sy1, static_cast<double>(iy + 1)) - std::max(sy0, static_cast<double>(iy));
+                    if (wy <= 0.0) {
+                        continue;
+                    }
+                    const std::uint8_t* sRow = src.data() + static_cast<std::ptrdiff_t>(iy) * srcStride;
+                    for (int ix = ix0; ix <= ix1; ++ix) {
+                        const double wx = std::min(sx1, static_cast<double>(ix + 1)) - std::max(sx0, static_cast<double>(ix));
+                        if (wx <= 0.0) {
+                            continue;
+                        }
+                        const double w = wx * wy;
+                        const std::uint8_t* px = sRow + ix * 4;
+                        sumR += static_cast<double>(px[0]) * w;
+                        sumG += static_cast<double>(px[1]) * w;
+                        sumB += static_cast<double>(px[2]) * w;
+                        sumA += static_cast<double>(px[3]) * w;
+                        sumW += w;
+                    }
+                }
+
+                std::uint8_t* out = dstRow + tx * 4;
+                if (sumW > 0.0) {
+                    const double invW = 1.0 / sumW;
+                    const int a = std::clamp(static_cast<int>(std::lround(sumA * invW)), 0, 255);
+                    out[0] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(sumR * invW)), 0, a));
+                    out[1] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(sumG * invW)), 0, a));
+                    out[2] = static_cast<std::uint8_t>(std::clamp(static_cast<int>(std::lround(sumB * invW)), 0, a));
+                    out[3] = static_cast<std::uint8_t>(a);
+                } else {
+                    out[0] = out[1] = out[2] = out[3] = 0;
+                }
+            }
+        }
+    } else {
+        // 小图放大时采用双线性平滑插值
+        for (int ty = 0; ty < thumbHeight; ++ty) {
+            const double fy = std::clamp((static_cast<double>(ty) + 0.5) * scaleY - 0.5, 0.0, static_cast<double>(sh - 1));
+            const int y0 = static_cast<int>(std::floor(fy));
+            const int y1 = std::min(sh - 1, y0 + 1);
+            const double wy1 = fy - static_cast<double>(y0);
+            const double wy0 = 1.0 - wy1;
+            const std::uint8_t* r0 = src.data() + static_cast<std::ptrdiff_t>(y0) * srcStride;
+            const std::uint8_t* r1 = src.data() + static_cast<std::ptrdiff_t>(y1) * srcStride;
+
+            std::uint8_t* dstRow = dstRgba8 + static_cast<std::ptrdiff_t>(ty) * dstStrideBytes;
+            for (int tx = 0; tx < thumbWidth; ++tx) {
+                const double fx = std::clamp((static_cast<double>(tx) + 0.5) * scaleX - 0.5, 0.0, static_cast<double>(sw - 1));
+                const int x0 = static_cast<int>(std::floor(fx));
+                const int x1 = std::min(sw - 1, x0 + 1);
+                const double wx1 = fx - static_cast<double>(x0);
+                const double wx0 = 1.0 - wx1;
+
+                const std::uint8_t* p00 = r0 + x0 * 4;
+                const std::uint8_t* p10 = r0 + x1 * 4;
+                const std::uint8_t* p01 = r1 + x0 * 4;
+                const std::uint8_t* p11 = r1 + x1 * 4;
+
+                const double w00 = wx0 * wy0;
+                const double w10 = wx1 * wy0;
+                const double w01 = wx0 * wy1;
+                const double w11 = wx1 * wy1;
+
+                const int a = std::clamp(
+                    static_cast<int>(std::lround(p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11)),
+                    0,
+                    255);
+                std::uint8_t* out = dstRow + tx * 4;
+                out[0] = static_cast<std::uint8_t>(std::clamp(
+                    static_cast<int>(std::lround(p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11)), 0, a));
+                out[1] = static_cast<std::uint8_t>(std::clamp(
+                    static_cast<int>(std::lround(p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11)), 0, a));
+                out[2] = static_cast<std::uint8_t>(std::clamp(
+                    static_cast<int>(std::lround(p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11)), 0, a));
+                out[3] = static_cast<std::uint8_t>(a);
+            }
+        }
+    }
 }
 
 } // namespace yh::core

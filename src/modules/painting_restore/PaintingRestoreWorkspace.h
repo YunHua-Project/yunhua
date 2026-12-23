@@ -25,6 +25,7 @@ class QPushButton;
 
 namespace yh::ai {
 class OnlineApiRestorationProvider;
+class OnlineApiRestorePromptProvider;
 }
 
 namespace yh::core {
@@ -80,6 +81,7 @@ public:
     editor::GroupLayerStripWidget* groupLayerStrip() const noexcept { return m_groupStrip; }
     editor::ColorRangeDialog* activeColorRangeDialog() const noexcept;
     ai::OnlineApiRestorationProvider* aiProvider() const noexcept { return m_aiProvider; }
+    ai::OnlineApiRestorePromptProvider* aiPromptProvider() const noexcept { return m_aiPromptProvider; }
 
     void syncAiSettingsFromStore();
     void triggerAiRestore();
@@ -111,6 +113,10 @@ private:
     void onOpenPreferencesDialog();
     void onExecuteAiRestore();
     void onCancelAiRestore();
+    bool isAiRestorePipelineBusy() const;
+    void dispatchAiRestoreStage2(const QString& prompt);
+    void onAiPromptProgress(int percent, const QString& statusText);
+    void onAiPromptCompleted(const ai::AiRestorePromptResult& result);
     void onAiRestoreProgress(int percent, const QString& statusText);
     void onAiRestoreCompleted(const ai::AiRestoreResult& result);
 
@@ -140,11 +146,20 @@ private:
         bool seamlessColorMatch = true;
         QString modelName;
         QSize canvasSize;
+        QSize apiImageSize;
+        QByteArray roiImageBytes;
+        QString roiImageMime;
+        QByteArray markedImageBytes;
+        QString markedImageMime;
+        QRect normalizedMaskBox1000;
+        bool usedVlPrompt = false;
+        QString debugDumpDir;
     };
 
     doc::Document* m_document = nullptr;
     editor::ColorService* m_colorService = nullptr;
     editor::ToolManager* m_toolManager = nullptr;
+    ai::OnlineApiRestorePromptProvider* m_aiPromptProvider = nullptr;
     ai::OnlineApiRestorationProvider* m_aiProvider = nullptr;
     PendingAiJob m_pendingAiJob;
 

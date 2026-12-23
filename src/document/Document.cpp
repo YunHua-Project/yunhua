@@ -2044,6 +2044,15 @@ bool Document::applyAiRestoredPatch(
     std::vector<std::uint8_t> maskBuf(static_cast<std::size_t>(roiW) * static_cast<std::size_t>(roiH), 0);
     paintedMaskAlpha8.readRect(clampedRoi, maskBuf.data(), roiW);
 
+    // 融合前基于未涂抹区域高通结构对 AI 返回图执行亚像素配准，消除 1..12px 偏移造成的墨线断连与重影
+    algo::alignAiRestoredRoi(
+        origContext.pixels.data(),
+        aiBuf.data(),
+        maskBuf.data(),
+        roiW,
+        roiH,
+        aiBuf.data());
+
     std::vector<std::uint8_t> dstBaseBuf(roiBytes, 0);
     std::vector<std::uint8_t> dstOutBuf(roiBytes, 0);
     QPoint totalOffset(0, 0);

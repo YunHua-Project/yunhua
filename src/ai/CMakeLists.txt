@@ -4,6 +4,12 @@ add_library(yunhua_ai STATIC
     IAiRestorationProvider.h
     OnlineApiRestorationProvider.h
     OnlineApiRestorationProvider.cpp
+    ICalligraphyRecognitionProvider.h
+    OnlineApiCalligraphyProvider.h
+    OnlineApiCalligraphyProvider.cpp
+    IRestorePromptProvider.h
+    OnlineApiRestorePromptProvider.h
+    OnlineApiRestorePromptProvider.cpp
 )
 
 target_include_directories(yunhua_ai

@@ -22,6 +22,7 @@ add_library(yunhua_editor_kit STATIC
     tools/AutoColorTool.cpp
     tools/BuiltinTools.h
     tools/BuiltinTools.cpp
+    canvas/ICanvasSceneAdapter.h
     canvas/ViewportTransform.h
     canvas/ViewportTransform.cpp
     canvas/RhiCanvasSurface.h

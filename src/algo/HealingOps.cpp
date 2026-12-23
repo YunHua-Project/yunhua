@@ -2,6 +2,9 @@
 
 #include "algo/BlendOps.h"
 
+#include <opencv2/core.hpp>
+#include <opencv2/imgproc.hpp>
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -1907,6 +1910,451 @@ bool applySpotHealingRoi(
     return anyModified;
 }
 
+bool resizeRgba8Premul(
+    const std::uint8_t* srcRgba8Premul,
+    int srcWidth,
+    int srcHeight,
+    int srcStrideBytes,
+    int dstWidth,
+    int dstHeight,
+    std::uint8_t* dstRgba8Premul,
+    int dstStrideBytes)
+{
+    if (!srcRgba8Premul || !dstRgba8Premul
+        || srcWidth <= 0 || srcHeight <= 0 || srcStrideBytes < srcWidth * 4
+        || dstWidth <= 0 || dstHeight <= 0 || dstStrideBytes < dstWidth * 4) {
+        return false;
+    }
+
+    if (srcWidth == dstWidth && srcHeight == dstHeight) {
+        for (int y = 0; y < srcHeight; ++y) {
+            std::memcpy(
+                dstRgba8Premul + static_cast<std::ptrdiff_t>(y) * dstStrideBytes,
+                srcRgba8Premul + static_cast<std::ptrdiff_t>(y) * srcStrideBytes,
+                static_cast<std::size_t>(srcWidth) * 4U);
+        }
+        return true;
+    }
+
+    const cv::Mat srcMat(
+        srcHeight,
+        srcWidth,
+        CV_8UC4,
+        const_cast<std::uint8_t*>(srcRgba8Premul),
+        static_cast<std::size_t>(srcStrideBytes));
+    cv::Mat dstMat(
+        dstHeight,
+        dstWidth,
+        CV_8UC4,
+        dstRgba8Premul,
+        static_cast<std::size_t>(dstStrideBytes));
+
+    const std::int64_t srcArea = static_cast<std::int64_t>(srcWidth) * static_cast<std::int64_t>(srcHeight);
+    const std::int64_t dstArea = static_cast<std::int64_t>(dstWidth) * static_cast<std::int64_t>(dstHeight);
+    const int interp = (dstArea < srcArea) ? cv::INTER_AREA : cv::INTER_LANCZOS4;
+    cv::resize(srcMat, dstMat, cv::Size(dstWidth, dstHeight), 0.0, 0.0, interp);
+
+    // 预乘 RGBA8 合法性保护（Lanczos4 偶发轻微过冲可能导致通道略大于 Alpha）
+    for (int y = 0; y < dstHeight; ++y) {
+        std::uint8_t* row = dstRgba8Premul + static_cast<std::ptrdiff_t>(y) * dstStrideBytes;
+        for (int x = 0; x < dstWidth; ++x) {
+            const std::uint8_t a = row[x * 4 + 3];
+            if (row[x * 4 + 0] > a) row[x * 4 + 0] = a;
+            if (row[x * 4 + 1] > a) row[x * 4 + 1] = a;
+            if (row[x * 4 + 2] > a) row[x * 4 + 2] = a;
+        }
+    }
+    return true;
+}
+
+bool alignAiRestoredRoi(
+    const std::uint8_t* origContextRgba8Premul,
+    const std::uint8_t* aiRestoredRgba8Premul,
+    const std::uint8_t* paintedMaskAlpha8,
+    int width,
+    int height,
+    std::uint8_t* alignedOutRgba8Premul,
+    double* outShiftX,
+    double* outShiftY)
+{
+    if (outShiftX) *outShiftX = 0.0;
+    if (outShiftY) *outShiftY = 0.0;
+
+    if (!origContextRgba8Premul || !aiRestoredRgba8Premul || !paintedMaskAlpha8
+        || !alignedOutRgba8Premul || width <= 0 || height <= 0) {
+        return false;
+    }
+
+    const std::size_t totalBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4U;
+    if (alignedOutRgba8Premul != aiRestoredRgba8Premul) {
+        std::memcpy(alignedOutRgba8Premul, aiRestoredRgba8Premul, totalBytes);
+    }
+
+    if (width < 48 || height < 48) {
+        return false;
+    }
+
+    // 1) 构建有效未涂抹区域掩码（远离涂抹区边界，避免 AI 修改内容干扰配准）
+    cv::Mat origGray(height, width, CV_32FC1);
+    cv::Mat aiGray(height, width, CV_32FC1);
+    cv::Mat holeBin(height, width, CV_8UC1, cv::Scalar(0));
+    cv::Mat opaqueBin(height, width, CV_8UC1, cv::Scalar(0));
+
+    for (int y = 0; y < height; ++y) {
+        float* oRow = origGray.ptr<float>(y);
+        float* aRow = aiGray.ptr<float>(y);
+        std::uint8_t* hRow = holeBin.ptr<std::uint8_t>(y);
+        std::uint8_t* qRow = opaqueBin.ptr<std::uint8_t>(y);
+        const std::size_t base = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
+        for (int x = 0; x < width; ++x) {
+            const std::uint8_t* op = origContextRgba8Premul + (base + static_cast<std::size_t>(x)) * 4U;
+            const std::uint8_t* ap = aiRestoredRgba8Premul + (base + static_cast<std::size_t>(x)) * 4U;
+            const std::uint8_t oa = op[3];
+            const std::uint8_t aa = ap[3];
+            if (oa > 0) {
+                const float inv = 255.0f / static_cast<float>(oa);
+                const float r = std::min(255.0f, static_cast<float>(op[0]) * inv);
+                const float g = std::min(255.0f, static_cast<float>(op[1]) * inv);
+                const float b = std::min(255.0f, static_cast<float>(op[2]) * inv);
+                oRow[x] = 0.299f * r + 0.587f * g + 0.114f * b;
+            } else {
+                oRow[x] = 0.0f;
+            }
+            if (aa > 0) {
+                const float inv = 255.0f / static_cast<float>(aa);
+                const float r = std::min(255.0f, static_cast<float>(ap[0]) * inv);
+                const float g = std::min(255.0f, static_cast<float>(ap[1]) * inv);
+                const float b = std::min(255.0f, static_cast<float>(ap[2]) * inv);
+                aRow[x] = 0.299f * r + 0.587f * g + 0.114f * b;
+            } else {
+                aRow[x] = 0.0f;
+            }
+            if (paintedMaskAlpha8[base + static_cast<std::size_t>(x)] >= 16) {
+                hRow[x] = 255;
+            }
+            if (oa >= 200 && aa >= 200) {
+                qRow[x] = 255;
+            }
+        }
+    }
+
+    const int dilateRad = std::clamp(std::min(width, height) / 48, 3, 14);
+    const cv::Mat dilateKernel = cv::getStructuringElement(
+        cv::MORPH_ELLIPSE, cv::Size(dilateRad * 2 + 1, dilateRad * 2 + 1));
+    cv::Mat holeDilated;
+    cv::dilate(holeBin, holeDilated, dilateKernel);
+
+    cv::Mat validMask(height, width, CV_8UC1, cv::Scalar(0));
+    const int borderMargin = std::clamp(std::min(width, height) / 40, 3, 12);
+    for (int y = borderMargin; y < height - borderMargin; ++y) {
+        const std::uint8_t* hRow = holeDilated.ptr<std::uint8_t>(y);
+        const std::uint8_t* qRow = opaqueBin.ptr<std::uint8_t>(y);
+        std::uint8_t* vRow = validMask.ptr<std::uint8_t>(y);
+        for (int x = borderMargin; x < width - borderMargin; ++x) {
+            if (hRow[x] == 0 && qRow[x] != 0) {
+                vRow[x] = 255;
+            }
+        }
+    }
+
+    const int validCount = cv::countNonZero(validMask);
+    const int totalPixels = width * height;
+    if (validCount < std::max(768, totalPixels / 6)) {
+        return false;
+    }
+
+    // 2) 缩放到 <= 512px 工作尺寸执行高通相位相关与掩码高斯牛顿亚像素配准（< 10ms）
+    const int maxSide = std::max(width, height);
+    const double workScale = (maxSide > 512) ? (512.0 / static_cast<double>(maxSide)) : 1.0;
+    const int workW = std::max(32, static_cast<int>(std::lround(static_cast<double>(width) * workScale)));
+    const int workH = std::max(32, static_cast<int>(std::lround(static_cast<double>(height) * workScale)));
+    const double sxToFull = static_cast<double>(width) / static_cast<double>(workW);
+    const double syToFull = static_cast<double>(height) / static_cast<double>(workH);
+
+    cv::Mat oWork, aWork, vWork;
+    if (workW == width && workH == height) {
+        oWork = origGray;
+        aWork = aiGray;
+        vWork = validMask;
+    } else {
+        cv::resize(origGray, oWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_AREA);
+        cv::resize(aiGray, aWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_AREA);
+        cv::resize(validMask, vWork, cv::Size(workW, workH), 0.0, 0.0, cv::INTER_NEAREST);
+    }
+
+    cv::Scalar oMean, oStd, aMean, aStd;
+    cv::meanStdDev(oWork, oMean, oStd, vWork);
+    cv::meanStdDev(aWork, aMean, aStd, vWork);
+    if (oStd[0] < 4.0 || aStd[0] < 4.0) {
+        return false; // 平坦纯色区域无需配准
+    }
+
+    // 提取零均值高通纹理特征，屏蔽整体色温/亮度漂移对配准的干扰
+    cv::Mat oBlur, aBlur;
+    cv::GaussianBlur(oWork, oBlur, cv::Size(0, 0), 3.5);
+    cv::GaussianBlur(aWork, aBlur, cv::Size(0, 0), 3.5);
+    cv::Mat oHp = oWork - oBlur;
+    cv::Mat aHp = aWork - aBlur;
+
+    cv::Mat vFloat;
+    vWork.convertTo(vFloat, CV_32FC1, 1.0 / 255.0);
+    cv::Mat vSoft;
+    cv::GaussianBlur(vFloat, vSoft, cv::Size(0, 0), 2.0);
+
+    cv::Mat oMasked = oHp.mul(vSoft);
+    cv::Mat aMasked = aHp.mul(vSoft);
+
+    cv::Mat hann;
+    cv::createHanningWindow(hann, cv::Size(workW, workH), CV_32F);
+    double pcResponse = 0.0;
+    const cv::Point2d pcShift = cv::phaseCorrelate(aMasked, oMasked, hann, &pcResponse);
+
+    // 评估任意 2x3 仿射映射在有效未涂抹区的高通 MAE 与归一化互相关 NCC
+    struct AlignScore {
+        double mae = 1e9;
+        double ncc = -1.0;
+    };
+    auto evalWarp = [&](double tx, double ty, double dScaleX, double dScaleY) -> AlignScore {
+        const double cx = static_cast<double>(workW) * 0.5;
+        const double cy = static_cast<double>(workH) * 0.5;
+        const double invSx = 1.0 / (1.0 + dScaleX);
+        const double invSy = 1.0 / (1.0 + dScaleY);
+
+        double sumAbs = 0.0;
+        double dot = 0.0;
+        double normO = 0.0;
+        double normA = 0.0;
+        int cnt = 0;
+
+        for (int y = 2; y < workH - 2; ++y) {
+            const std::uint8_t* vRow = vWork.ptr<std::uint8_t>(y);
+            const float* oRow = oHp.ptr<float>(y);
+            for (int x = 2; x < workW - 2; ++x) {
+                if (vRow[x] == 0) {
+                    continue;
+                }
+                const double sx = (static_cast<double>(x) - tx - cx) * invSx + cx;
+                const double sy = (static_cast<double>(y) - ty - cy) * invSy + cy;
+                const int ix = static_cast<int>(std::floor(sx));
+                const int iy = static_cast<int>(std::floor(sy));
+                if (ix < 0 || iy < 0 || ix + 1 >= workW || iy + 1 >= workH) {
+                    continue;
+                }
+                const float fx = static_cast<float>(sx - static_cast<double>(ix));
+                const float fy = static_cast<float>(sy - static_cast<double>(iy));
+                const float* r0 = aHp.ptr<float>(iy);
+                const float* r1 = aHp.ptr<float>(iy + 1);
+                const float av = (r0[ix] * (1.0f - fx) + r0[ix + 1] * fx) * (1.0f - fy)
+                    + (r1[ix] * (1.0f - fx) + r1[ix + 1] * fx) * fy;
+                const float ov = oRow[x];
+                sumAbs += std::abs(static_cast<double>(ov - av));
+                dot += static_cast<double>(ov) * static_cast<double>(av);
+                normO += static_cast<double>(ov) * static_cast<double>(ov);
+                normA += static_cast<double>(av) * static_cast<double>(av);
+                ++cnt;
+            }
+        }
+        AlignScore sc;
+        if (cnt > 256 && normO > 1e-6 && normA > 1e-6) {
+            sc.mae = sumAbs / static_cast<double>(cnt);
+            sc.ncc = dot / std::sqrt(normO * normA);
+        }
+        return sc;
+    };
+
+    const AlignScore baseScore = evalWarp(0.0, 0.0, 0.0, 0.0);
+    const double maxShiftFull = std::min(18.0, static_cast<double>(std::min(width, height)) * 0.06);
+    const double maxShiftWorkX = maxShiftFull / sxToFull;
+    const double maxShiftWorkY = maxShiftFull / syToFull;
+
+    // 校验相位相关候选（同时测试 +shift 与 -shift，杜绝符号误判）
+    double bestTx = 0.0;
+    double bestTy = 0.0;
+    AlignScore bestScore = baseScore;
+    if (pcResponse >= 0.08) {
+        const std::array<cv::Point2d, 2> candidates = {pcShift, cv::Point2d(-pcShift.x, -pcShift.y)};
+        for (const cv::Point2d& cand : candidates) {
+            if (std::abs(cand.x) <= maxShiftWorkX && std::abs(cand.y) <= maxShiftWorkY) {
+                const AlignScore sc = evalWarp(cand.x, cand.y, 0.0, 0.0);
+                if (sc.mae < bestScore.mae && sc.ncc >= bestScore.ncc) {
+                    bestScore = sc;
+                    bestTx = cand.x;
+                    bestTy = cand.y;
+                }
+            }
+        }
+    }
+
+    // 3) 掩码高斯牛顿亚像素精化（4 自由度：tx, ty, dScaleX, dScaleY，带 Huber 鲁棒加权）
+    cv::Mat gradX, gradY;
+    cv::Sobel(aHp, gradX, CV_32FC1, 1, 0, 3, 0.125);
+    cv::Sobel(aHp, gradY, CV_32FC1, 0, 1, 3, 0.125);
+
+    auto refineParams = [&](double initTx, double initTy, bool optimizeScale,
+                            double& outTx, double& outTy, double& outDsx, double& outDsy) {
+        double tx = initTx;
+        double ty = initTy;
+        double dsx = 0.0;
+        double dsy = 0.0;
+        const double cx = static_cast<double>(workW) * 0.5;
+        const double cy = static_cast<double>(workH) * 0.5;
+        const int dof = optimizeScale ? 4 : 2;
+        constexpr double kHuberDelta = 12.0;
+
+        for (int iter = 0; iter < 10; ++iter) {
+            cv::Mat H = cv::Mat::zeros(dof, dof, CV_64FC1);
+            cv::Mat b = cv::Mat::zeros(dof, 1, CV_64FC1);
+            const double invSx = 1.0 / (1.0 + dsx);
+            const double invSy = 1.0 / (1.0 + dsy);
+
+            for (int y = 2; y < workH - 2; ++y) {
+                const std::uint8_t* vRow = vWork.ptr<std::uint8_t>(y);
+                const float* oRow = oHp.ptr<float>(y);
+                for (int x = 2; x < workW - 2; ++x) {
+                    if (vRow[x] == 0) {
+                        continue;
+                    }
+                    const double dxC = static_cast<double>(x) - tx - cx;
+                    const double dyC = static_cast<double>(y) - ty - cy;
+                    const double sx = dxC * invSx + cx;
+                    const double sy = dyC * invSy + cy;
+                    const int ix = static_cast<int>(std::floor(sx));
+                    const int iy = static_cast<int>(std::floor(sy));
+                    if (ix < 1 || iy < 1 || ix + 1 >= workW - 1 || iy + 1 >= workH - 1) {
+                        continue;
+                    }
+                    const float fx = static_cast<float>(sx - static_cast<double>(ix));
+                    const float fy = static_cast<float>(sy - static_cast<double>(iy));
+                    auto sampleBilinear = [&](const cv::Mat& mat) -> double {
+                        const float* r0 = mat.ptr<float>(iy);
+                        const float* r1 = mat.ptr<float>(iy + 1);
+                        return static_cast<double>(
+                            (r0[ix] * (1.0f - fx) + r0[ix + 1] * fx) * (1.0f - fy)
+                            + (r1[ix] * (1.0f - fx) + r1[ix + 1] * fx) * fy);
+                    };
+
+                    const double av = sampleBilinear(aHp);
+                    const double gx = sampleBilinear(gradX);
+                    const double gy = sampleBilinear(gradY);
+                    const double err = static_cast<double>(oRow[x]) - av;
+                    const double absErr = std::abs(err);
+                    const double wHuber = (absErr <= kHuberDelta) ? 1.0 : (kHuberDelta / absErr);
+
+                    // 雅可比 d(aHp(sx, sy)) / d(tx, ty, dsx, dsy)
+                    double J[4] = {
+                        -gx * invSx,
+                        -gy * invSy,
+                        -gx * dxC * invSx * invSx,
+                        -gy * dyC * invSy * invSy,
+                    };
+                    for (int r = 0; r < dof; ++r) {
+                        b.at<double>(r, 0) += wHuber * J[r] * err;
+                        for (int c = r; c < dof; ++c) {
+                            H.at<double>(r, c) += wHuber * J[r] * J[c];
+                        }
+                    }
+                }
+            }
+
+            for (int r = 0; r < dof; ++r) {
+                H.at<double>(r, r) += 1e-3;
+                for (int c = 0; c < r; ++c) {
+                    H.at<double>(r, c) = H.at<double>(c, r);
+                }
+            }
+
+            cv::Mat step;
+            if (!cv::solve(H, b, step, cv::DECOMP_CHOLESKY)) {
+                break;
+            }
+            const double dtx = std::clamp(step.at<double>(0, 0), -2.5, 2.5);
+            const double dty = std::clamp(step.at<double>(1, 0), -2.5, 2.5);
+            tx = std::clamp(tx + dtx, -maxShiftWorkX, maxShiftWorkX);
+            ty = std::clamp(ty + dty, -maxShiftWorkY, maxShiftWorkY);
+            double dScaleStep = 0.0;
+            if (optimizeScale) {
+                const double s0 = std::clamp(step.at<double>(2, 0), -0.01, 0.01);
+                const double s1 = std::clamp(step.at<double>(3, 0), -0.01, 0.01);
+                dsx = std::clamp(dsx + s0, -0.025, 0.025);
+                dsy = std::clamp(dsy + s1, -0.025, 0.025);
+                dScaleStep = std::max(std::abs(s0), std::abs(s1));
+            }
+            if (std::hypot(dtx, dty) < 0.015 && dScaleStep < 1e-4) {
+                break;
+            }
+        }
+        outTx = tx;
+        outTy = ty;
+        outDsx = dsx;
+        outDsy = dsy;
+    };
+
+    double transTx = 0.0, transTy = 0.0, zero0 = 0.0, zero1 = 0.0;
+    refineParams(bestTx, bestTy, false, transTx, transTy, zero0, zero1);
+    const AlignScore transScore = evalWarp(transTx, transTy, 0.0, 0.0);
+
+    double affTx = 0.0, affTy = 0.0, affDsx = 0.0, affDsy = 0.0;
+    refineParams(transTx, transTy, true, affTx, affTy, affDsx, affDsy);
+    const AlignScore affScore = evalWarp(affTx, affTy, affDsx, affDsy);
+
+    double chosenTx = transTx;
+    double chosenTy = transTy;
+    double chosenDsx = 0.0;
+    double chosenDsy = 0.0;
+    AlignScore chosenScore = transScore;
+    if (affScore.mae < transScore.mae * 0.985 && affScore.ncc > transScore.ncc + 0.005) {
+        chosenTx = affTx;
+        chosenTy = affTy;
+        chosenDsx = affDsx;
+        chosenDsy = affDsy;
+        chosenScore = affScore;
+    }
+
+    const double fullTx = chosenTx * sxToFull;
+    const double fullTy = chosenTy * syToFull;
+    const bool nonTrivialShift = std::hypot(fullTx, fullTy) >= 0.20
+        || std::abs(chosenDsx) * static_cast<double>(width) >= 0.35
+        || std::abs(chosenDsy) * static_cast<double>(height) >= 0.35;
+    const bool clearlyImproved = (chosenScore.mae < baseScore.mae * 0.97)
+        && (chosenScore.ncc > baseScore.ncc + 0.008)
+        && (chosenScore.ncc >= 0.35);
+
+    if (!nonTrivialShift || !clearlyImproved) {
+        return false;
+    }
+
+    // 4) 应用全分辨率亚像素仿射对齐（前向映射：dst(x, y) 来自 src((x - tx - cx)/(1+dsx) + cx)）
+    const double scaleX = 1.0 + chosenDsx;
+    const double scaleY = 1.0 + chosenDsy;
+    const double fullCx = static_cast<double>(width) * 0.5;
+    const double fullCy = static_cast<double>(height) * 0.5;
+    cv::Mat M(2, 3, CV_64FC1);
+    M.at<double>(0, 0) = scaleX;
+    M.at<double>(0, 1) = 0.0;
+    M.at<double>(0, 2) = fullTx + fullCx * (1.0 - scaleX);
+    M.at<double>(1, 0) = 0.0;
+    M.at<double>(1, 1) = scaleY;
+    M.at<double>(1, 2) = fullTy + fullCy * (1.0 - scaleY);
+
+    cv::Mat srcCopy(height, width, CV_8UC4);
+    std::memcpy(srcCopy.data, aiRestoredRgba8Premul, totalBytes);
+    cv::Mat dstMat(height, width, CV_8UC4, alignedOutRgba8Premul);
+    cv::warpAffine(srcCopy, dstMat, M, cv::Size(width, height), cv::INTER_CUBIC, cv::BORDER_REPLICATE);
+
+    // 预乘 RGBA8 合法性保护
+    for (std::size_t i = 0; i < static_cast<std::size_t>(width) * static_cast<std::size_t>(height); ++i) {
+        std::uint8_t* px = alignedOutRgba8Premul + i * 4U;
+        const std::uint8_t a = px[3];
+        if (px[0] > a) px[0] = a;
+        if (px[1] > a) px[1] = a;
+        if (px[2] > a) px[2] = a;
+    }
+
+    if (outShiftX) *outShiftX = fullTx;
+    if (outShiftY) *outShiftY = fullTy;
+    return true;
+}
+
 bool blendAiRestoredRoi(
     const std::uint8_t* origContextRgba8Premul,
     const std::uint8_t* dstBaseRgba8Premul,
@@ -2024,13 +2472,14 @@ bool blendAiRestoredRoi(
         }
     }
 
-    // 3) 可选边界调和色彩对齐：沿蒙版紧邻外环采样 orig - ai 的低频色偏并通过多重网格平滑补偿，消除色温漂移接缝
+    // 3) 可选低频边界调和色彩对齐：
+    //    先用掩码归一化高斯低通滤波（屏蔽破损洞内像素渗色、滤除绢纹/墨线高频噪点），
+    //    再沿蒙版外环采样并剔除离群尖峰，最后通过多重网格谐波平滑补偿低频白平衡/光照漂移。
     if (seamlessColorMatch) {
         std::vector<std::uint8_t> hole(total, 0);
         std::vector<std::uint8_t> knownBnd(total, 0);
         std::vector<Float4> deltaField(total);
         int holeCnt = 0;
-        int bndCnt = 0;
 
         for (std::size_t i = 0; i < total; ++i) {
             if (mask[i] >= 16) {
@@ -2040,41 +2489,93 @@ bool blendAiRestoredRoi(
         }
 
         if (holeCnt > 0) {
+            // 掩码归一化低通滤波：仅对洞外有效像素求局部低频均值，严防洞内白斑/黑洞向边界渗色
+            cv::Mat origRgbW(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
+            cv::Mat aiRgbW(height, width, CV_32FC3, cv::Scalar(0.0f, 0.0f, 0.0f));
+            cv::Mat validW(height, width, CV_32FC1, cv::Scalar(0.0f));
             for (int y = 0; y < height; ++y) {
+                cv::Vec3f* oRow = origRgbW.ptr<cv::Vec3f>(y);
+                cv::Vec3f* aRow = aiRgbW.ptr<cv::Vec3f>(y);
+                float* wRow = validW.ptr<float>(y);
+                const std::size_t rowOff = static_cast<std::size_t>(y) * static_cast<std::size_t>(width);
                 for (int x = 0; x < width; ++x) {
-                    const std::size_t idx = static_cast<std::size_t>(y) * width + x;
-                    if (hole[idx] != 0) {
-                        continue;
+                    const std::size_t idx = rowOff + static_cast<std::size_t>(x);
+                    if (hole[idx] == 0 && origF[idx].c[3] > 8.0f && aiF[idx].c[3] > 8.0f) {
+                        oRow[x] = cv::Vec3f(origF[idx].c[0], origF[idx].c[1], origF[idx].c[2]);
+                        aRow[x] = cv::Vec3f(aiF[idx].c[0], aiF[idx].c[1], aiF[idx].c[2]);
+                        wRow[x] = 1.0f;
                     }
-                    if (origF[idx].c[3] <= 8.0f || aiF[idx].c[3] <= 8.0f) {
+                }
+            }
+
+            const double lpSigma = std::clamp(static_cast<double>(std::min(width, height)) * 0.025, 2.5, 8.0);
+            cv::Mat origLowW, aiLowW, weightBlur;
+            cv::GaussianBlur(origRgbW, origLowW, cv::Size(0, 0), lpSigma);
+            cv::GaussianBlur(aiRgbW, aiLowW, cv::Size(0, 0), lpSigma);
+            cv::GaussianBlur(validW, weightBlur, cv::Size(0, 0), lpSigma);
+
+            // 收集紧邻洞外 1..4 像素环带的低频色差并计算稳健中位数，抑制残余墨线边界尖峰
+            struct RingSample {
+                std::size_t idx;
+                float d[3];
+            };
+            std::vector<RingSample> ringSamples;
+            ringSamples.reserve(static_cast<std::size_t>(width + height) * 8U);
+
+            const int ringRad = std::clamp(std::min(width, height) / 48, 2, 4);
+            for (int y = 0; y < height; ++y) {
+                const cv::Vec3f* oRow = origLowW.ptr<cv::Vec3f>(y);
+                const cv::Vec3f* aRow = aiLowW.ptr<cv::Vec3f>(y);
+                const float* wRow = weightBlur.ptr<float>(y);
+                for (int x = 0; x < width; ++x) {
+                    const std::size_t idx = static_cast<std::size_t>(y) * static_cast<std::size_t>(width) + static_cast<std::size_t>(x);
+                    if (hole[idx] != 0 || origF[idx].c[3] <= 8.0f || aiF[idx].c[3] <= 8.0f || wRow[x] < 0.05f) {
                         continue;
                     }
                     bool nearHole = false;
-                    for (int dy = -2; dy <= 2 && !nearHole; ++dy) {
+                    for (int dy = -ringRad; dy <= ringRad && !nearHole; ++dy) {
                         const int ny = y + dy;
                         if (ny < 0 || ny >= height) continue;
-                        for (int dx = -2; dx <= 2; ++dx) {
+                        for (int dx = -ringRad; dx <= ringRad; ++dx) {
                             const int nx = x + dx;
                             if (nx < 0 || nx >= width) continue;
-                            if (hole[static_cast<std::size_t>(ny) * width + nx] != 0) {
+                            if (hole[static_cast<std::size_t>(ny) * static_cast<std::size_t>(width) + static_cast<std::size_t>(nx)] != 0) {
                                 nearHole = true;
                                 break;
                             }
                         }
                     }
                     if (nearHole) {
-                        knownBnd[idx] = 1;
-                        // 限幅 [-45, +45] 仅补偿整体白平衡/光照漂移，避免压制 AI 修复的真实彩绘高反差
-                        for (int k = 0; k < 3; ++k) {
-                            deltaField[idx].c[k] = std::clamp(origF[idx].c[k] - aiF[idx].c[k], -45.0f, 45.0f);
-                        }
-                        deltaField[idx].c[3] = 0.0f;
-                        ++bndCnt;
+                        const float invW = 1.0f / wRow[x];
+                        const cv::Vec3f ol = oRow[x] * invW;
+                        const cv::Vec3f al = aRow[x] * invW;
+                        ringSamples.push_back(RingSample{idx, {ol[0] - al[0], ol[1] - al[1], ol[2] - al[2]}});
                     }
                 }
             }
 
-            if (bndCnt > 0) {
+            if (!ringSamples.empty()) {
+                float med[3] = {0.0f, 0.0f, 0.0f};
+                std::vector<float> tmpVals(ringSamples.size());
+                for (int k = 0; k < 3; ++k) {
+                    for (std::size_t i = 0; i < ringSamples.size(); ++i) {
+                        tmpVals[i] = ringSamples[i].d[k];
+                    }
+                    const std::size_t mid = tmpVals.size() / 2U;
+                    std::nth_element(tmpVals.begin(), tmpVals.begin() + static_cast<std::ptrdiff_t>(mid), tmpVals.end());
+                    med[k] = tmpVals[mid];
+                }
+
+                for (const RingSample& s : ringSamples) {
+                    knownBnd[s.idx] = 1;
+                    for (int k = 0; k < 3; ++k) {
+                        // 先围绕环带中位数收敛离群尖峰，再整体限幅 [-35, +35]，防止高反差墨线把修复区染脏
+                        const float robustD = std::clamp(s.d[k], med[k] - 12.0f, med[k] + 12.0f);
+                        deltaField[s.idx].c[k] = std::clamp(robustD, -35.0f, 35.0f);
+                    }
+                    deltaField[s.idx].c[3] = 0.0f;
+                }
+
                 const std::vector<PoissonGridLevel> hier = buildPoissonHierarchy(width, height, hole, knownBnd);
                 std::vector<Float4> smoothDelta;
                 solveHarmonicFill(hier, deltaField, smoothDelta);

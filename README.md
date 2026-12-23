@@ -1,6 +1,6 @@
 # 云画（Yunhua）
 
-面向古籍与书画修复的高性能 Qt 6（C++17 + CMake + vcpkg + `QRhiWidget`）桌面软件。
+面向古籍与书画修复的 Qt 6（C++17 + CMake + vcpkg）桌面软件。
 
 ## 环境要求
 

@@ -157,18 +157,60 @@ QRect AiRestoreTool::computeExpandedContextRoi(const QRect& maskBounds, const QS
         return {};
     }
 
-    // 自动扩大涂抹区域上下文：每侧至少扩 1.25x 涂抹主跨度，并兼顾画布比例保底，贴边时自动向画布内侧顺延
-    const int maskSpan = std::max(clampedMask.width(), clampedMask.height());
-    const int minCanvasSide = std::min(canvasRect.width(), canvasRect.height());
-    const int padByMask = static_cast<int>(std::lround(static_cast<double>(maskSpan) * 1.25));
-    const int padFloor = std::min(std::max(240, minCanvasSide / 6), 512);
-    const int pad = std::clamp(std::max(padByMask, padFloor), 160, 768);
+    // 自适应上下文窗口策略（兼顾小图与 1GB 超大图）：
+    // 1) 极小涂抹（maskSpan < 80）：保留充分周边结构参考（至少 ~520px）且避免在过大幅面中失去注意力；
+    // 2) 中等涂抹（80..1800）：适度扩边并在画布允许时优先凑满 >= 921,600 px（约 1K）并对齐 16 倍数，
+    //    使发给 Seedream 5.5 的 ROI 实现 1:1 零放大、零缩小、零拉伸；
+    // 3) 超大涂抹（> 1800）：收敛扩边比例，充分利用 Seedream 5.5 原生 3K 上限，避免无谓降采样变糊。
+    const int maskW = clampedMask.width();
+    const int maskH = clampedMask.height();
+    const int maskSpan = std::max(maskW, maskH);
 
-    const int targetW = std::min(canvasRect.width(), clampedMask.width() + pad * 2);
-    const int targetH = std::min(canvasRect.height(), clampedMask.height() + pad * 2);
+    int pad = 240;
+    if (maskSpan < 80) {
+        pad = std::max(240, static_cast<int>(std::lround(static_cast<double>(maskSpan) * 2.5)));
+    } else if (maskSpan <= 1800) {
+        pad = std::clamp(static_cast<int>(std::lround(static_cast<double>(maskSpan) * 0.75)), 240, 512);
+    } else {
+        pad = std::clamp(static_cast<int>(std::lround(static_cast<double>(maskSpan) * 0.35)), 256, 512);
+    }
 
-    int left = clampedMask.left() - pad;
-    int top = clampedMask.top() - pad;
+    int targetW = std::min(canvasRect.width(), maskW + pad * 2);
+    int targetH = std::min(canvasRect.height(), maskH + pad * 2);
+
+    constexpr std::int64_t kSeedreamMinPixels = 921600LL;
+    constexpr double kNativeTargetPixels = 1048576.0; // 1024 * 1024
+    const std::int64_t curArea = static_cast<std::int64_t>(targetW) * static_cast<std::int64_t>(targetH);
+    const std::int64_t canvasArea = static_cast<std::int64_t>(canvasRect.width())
+        * static_cast<std::int64_t>(canvasRect.height());
+    if (maskSpan >= 80 && curArea < kSeedreamMinPixels && canvasArea >= kSeedreamMinPixels) {
+        const double grow = std::sqrt(kNativeTargetPixels / static_cast<double>(std::max<std::int64_t>(1, curArea)));
+        targetW = std::min(canvasRect.width(), static_cast<int>(std::ceil(static_cast<double>(targetW) * grow)));
+        targetH = std::min(canvasRect.height(), static_cast<int>(std::ceil(static_cast<double>(targetH) * grow)));
+        while (static_cast<std::int64_t>(targetW) * static_cast<std::int64_t>(targetH) < kSeedreamMinPixels
+               && (targetW < canvasRect.width() || targetH < canvasRect.height())) {
+            if (targetW <= targetH && targetW < canvasRect.width()) {
+                targetW = std::min(canvasRect.width(), targetW + 16);
+            } else if (targetH < canvasRect.height()) {
+                targetH = std::min(canvasRect.height(), targetH + 16);
+            } else {
+                targetW = std::min(canvasRect.width(), targetW + 16);
+            }
+        }
+    }
+
+    auto snapUp16InCanvas = [](int val, int limit) {
+        if (val >= limit || limit < 16) {
+            return std::min(val, limit);
+        }
+        const int up = ((val + 15) / 16) * 16;
+        return (up <= limit) ? up : std::min(val, limit);
+    };
+    targetW = snapUp16InCanvas(targetW, canvasRect.width());
+    targetH = snapUp16InCanvas(targetH, canvasRect.height());
+
+    int left = clampedMask.center().x() - targetW / 2;
+    int top = clampedMask.center().y() - targetH / 2;
     if (left < 0) {
         left = 0;
     } else if (left + targetW > canvasRect.width()) {

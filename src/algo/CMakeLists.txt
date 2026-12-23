@@ -1,5 +1,6 @@
 # yunhua_algo: 纯 CPU/SIMD 图像算法层（仅依赖 yunhua_core，零 QtGui/Widgets 依赖）
-find_package(OpenCV CONFIG REQUIRED COMPONENTS core imgproc calib3d mcc)
+find_package(OpenCV CONFIG REQUIRED COMPONENTS core imgproc calib3d mcc dnn)
+find_package(onnxruntime CONFIG REQUIRED)
 
 add_library(yunhua_algo STATIC
     AutoColorOps.h
@@ -7,6 +8,16 @@ add_library(yunhua_algo STATIC
     BlendMode.h
     BlendOps.h
     BlendOps.cpp
+    book/BookCorrectionPipeline.h
+    book/BookCorrectionPipeline.cpp
+    book/BookFlattenerMath.h
+    book/BookFlattenerMath.cpp
+    book/BookFlattenerRuntime.h
+    book/BookFlattenerRuntime.cpp
+    book/BookOnnxRuntime.h
+    book/BookOnnxRuntime.cpp
+    book/BookTextLayoutOps.h
+    book/BookTextLayoutOps.cpp
     BrushOps.h
     BrushOps.cpp
     ColorCorrectionParams.h
@@ -38,4 +49,6 @@ target_link_libraries(yunhua_algo
         opencv_imgproc
         opencv_calib3d
         opencv_mcc
+        opencv_dnn
+        onnxruntime::onnxruntime
 )

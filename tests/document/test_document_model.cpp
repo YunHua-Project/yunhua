@@ -1089,11 +1089,11 @@ void TestDocumentModel::aiRestoredPatchSeamlessFusionToNewLayerAndCurrentLayer()
         1.0f,
         6,
         true,
-        QStringLiteral("AI 修复 (qwen-image-3.0-pro)")));
+        QStringLiteral("AI 修复 (doubao-seedream-5-5-261028)")));
 
     QCOMPARE(doc.activeGroup()->children().size(), static_cast<std::size_t>(2));
     const auto* newRaster = static_cast<const yh::doc::RasterLayer*>(doc.activeLayer().get());
-    QCOMPARE(newRaster->name(), QStringLiteral("AI 修复 (qwen-image-3.0-pro)"));
+    QCOMPARE(newRaster->name(), QStringLiteral("AI 修复 (doubao-seedream-5-5-261028)"));
 
     std::uint8_t newCenter[4] = {}, newOutside[4] = {}, origCenter[4] = {};
     newRaster->paintDeviceForRead()->readRect(QRect(100, 100, 1, 1), newCenter, 4);
@@ -1134,6 +1134,88 @@ void TestDocumentModel::aiRestoredPatchSeamlessFusionToNewLayerAndCurrentLayer()
     doc.history()->undo();
     baseRaster->paintDeviceForRead()->readRect(QRect(100, 100, 1, 1), mergedCenter, 4);
     QCOMPARE(mergedCenter[0], static_cast<std::uint8_t>(20));
+
+    // 3. 验证亚像素配准 + 低频色彩对齐抗墨线污染：
+    //    构造带清晰绢纹与纵横墨线的 240x240 古画，中心 x=120 竖墨线存在发白剥落缺损；
+    //    模拟 AI 返回已修好墨线但整幅偏移 (+4, -3) 像素的结果图，验证自动配准对齐回 x=120 且不染脏周围绢底。
+    {
+        constexpr int sw = 240;
+        constexpr int sh = 240;
+        auto sampleSilkPainting = [](int x, int y, bool withDamage) -> std::array<std::uint8_t, 4> {
+            const int cx = std::clamp(x, 0, sw - 1);
+            const int cy = std::clamp(y, 0, sh - 1);
+            if (withDamage && cx >= 110 && cx <= 130 && cy >= 110 && cy <= 130) {
+                return {238, 236, 228, 255}; // 指尖发白剥落
+            }
+            // 细密绢本经纬织纹 + 多组清晰构图墨线（提供强二维配准纹理）
+            int r = 208 + ((cx % 4 == 0) ? -10 : 6) + ((cy % 4 == 0) ? -8 : 5);
+            int g = 186 + ((cx % 4 == 0) ? -10 : 6) + ((cy % 4 == 0) ? -8 : 5);
+            int b = 144 + ((cx % 4 == 0) ? -8 : 4) + ((cy % 4 == 0) ? -6 : 4);
+            const bool onVerticalInk = (std::abs(cx - 120) <= 1) || (std::abs(cx - 55) <= 2) || (std::abs(cx - 185) <= 2);
+            const bool onHorizontalInk = (std::abs(cy - 60) <= 2) || (std::abs(cy - 180) <= 2);
+            const bool onDiagOrnament = (std::abs((cx - 40) - (cy - 40)) <= 2 && cx >= 30 && cx <= 90);
+            if (onVerticalInk || onHorizontalInk || onDiagOrnament) {
+                r = 34;
+                g = 30;
+                b = 26;
+            }
+            return {
+                static_cast<std::uint8_t>(std::clamp(r, 0, 255)),
+                static_cast<std::uint8_t>(std::clamp(g, 0, 255)),
+                static_cast<std::uint8_t>(std::clamp(b, 0, 255)),
+                255
+            };
+        };
+
+        std::vector<std::uint8_t> silkOrig(static_cast<std::size_t>(sw) * sh * 4U, 255);
+        std::vector<std::uint8_t> silkAiShifted(static_cast<std::size_t>(sw) * sh * 4U, 255);
+        for (int y = 0; y < sh; ++y) {
+            for (int x = 0; x < sw; ++x) {
+                const std::size_t idx = (static_cast<std::size_t>(y) * sw + x) * 4U;
+                const auto o = sampleSilkPainting(x, y, true);
+                // 模拟 AI 整体向右偏移 +4、向上偏移 -3（即 ai(x,y) = clean(x-4, y+3)）
+                const auto a = sampleSilkPainting(x - 4, y + 3, false);
+                for (int c = 0; c < 4; ++c) {
+                    silkOrig[idx + c] = o[static_cast<std::size_t>(c)];
+                    silkAiShifted[idx + c] = a[static_cast<std::size_t>(c)];
+                }
+            }
+        }
+
+        yh::doc::Document silkDoc;
+        silkDoc.loadFromRasterPixels(QSize(sw, sh), QStringLiteral("绢本古画"), QString(), silkOrig.data(), sw * 4);
+
+        const yh::algo::RadialBrushMask mStamp = yh::algo::buildRadialBrushMask(36, 1.0f);
+        yh::core::PaintDevice mDev(yh::core::PixelFormat::Alpha8);
+        const QRect mRect(120 - 18, 120 - 18, 36, 36);
+        mDev.writeRect(mRect, mStamp.alpha.data(), mStamp.size);
+
+        QVERIFY(silkDoc.applyAiRestoredPatch(
+            QRect(0, 0, sw, sh),
+            silkAiShifted.data(),
+            sw * 4,
+            mDev,
+            mRect,
+            true,
+            1.0f,
+            4,
+            true,
+            QStringLiteral("AI 修复对齐验证")));
+
+        const auto* alignedLayer = static_cast<const yh::doc::RasterLayer*>(silkDoc.activeLayer().get());
+        QVERIFY(alignedLayer != nullptr);
+
+        std::uint8_t inkPx[4] = {}, shiftedSpotPx[4] = {}, silkBgPx[4] = {};
+        alignedLayer->paintDeviceForRead()->readRect(QRect(120, 120, 1, 1), inkPx, 4);
+        alignedLayer->paintDeviceForRead()->readRect(QRect(124, 120, 1, 1), shiftedSpotPx, 4);
+        alignedLayer->paintDeviceForRead()->readRect(QRect(112, 120, 1, 1), silkBgPx, 4);
+
+        // 配准后 x=120 应恢复深黑墨线，原偏移落点 x=124 恢复暖色绢底，且墨线外环不污染周围绢底色
+        QVERIFY2(inkPx[0] < 80, qPrintable(QStringLiteral("Expected realigned dark ink at x=120, got R=%1").arg(inkPx[0])));
+        QVERIFY2(shiftedSpotPx[0] > 175, qPrintable(QStringLiteral("Expected silk background at x=124, got R=%1").arg(shiftedSpotPx[0])));
+        QVERIFY2(silkBgPx[0] >= 180 && silkBgPx[0] <= 232,
+                 qPrintable(QStringLiteral("Expected clean silk background at x=112, got R=%1").arg(silkBgPx[0])));
+    }
 }
 
 void TestDocumentModel::autoColorCardDetectCalibrateRbfTweakAndBakeUndo()

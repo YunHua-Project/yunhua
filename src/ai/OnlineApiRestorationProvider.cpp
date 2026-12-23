@@ -7,17 +7,67 @@
 #include <QNetworkRequest>
 #include <QUrl>
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 namespace yh::ai {
 
 namespace {
 
-bool shouldUseDashScopeMultimodal(const AiEndpointConfig& cfg, const QUrl& url)
+// 豆包 Seedream 5.5 显式 WxH 像素尺寸范围约束：[921,600 (1280x720), 8,294,400 (2880x2880)]，宽高比 [1/16, 16]
+QString normalizeSeedreamSizeString(const QSize& requestedSize)
 {
-    const QString modelLower = cfg.model.trimmed().toLower();
-    const QString urlLower = url.toString().toLower();
-    return modelLower.startsWith(QStringLiteral("qwen-image"))
-        || urlLower.contains(QStringLiteral("multimodal-generation"))
-        || urlLower.contains(QStringLiteral("aliyuncs.com"));
+    if (!requestedSize.isValid() || requestedSize.isEmpty()) {
+        return QStringLiteral("2K");
+    }
+
+    constexpr std::int64_t kMinPixels = 921600LL;
+    constexpr std::int64_t kMaxPixels = 8294400LL;
+    constexpr double kTargetMinPixels = 1048576.0; // 1024 * 1024
+    constexpr double kTargetMaxPixels = 4194304.0; // 2048 * 2048
+
+    double w = static_cast<double>(std::max(1, requestedSize.width()));
+    double h = static_cast<double>(std::max(1, requestedSize.height()));
+    const double ratio = w / h;
+    const std::int64_t rawArea = static_cast<std::int64_t>(requestedSize.width())
+        * static_cast<std::int64_t>(requestedSize.height());
+
+    if (rawArea >= kMinPixels && rawArea <= kMaxPixels && ratio >= (1.0 / 16.0) && ratio <= 16.0) {
+        return QStringLiteral("%1x%2").arg(requestedSize.width()).arg(requestedSize.height());
+    }
+
+    if (ratio > 16.0) {
+        w = h * 16.0;
+    } else if (ratio < (1.0 / 16.0)) {
+        h = w * 16.0;
+    }
+
+    double scale = 1.0;
+    const double area = w * h;
+    if (area < kTargetMinPixels) {
+        scale = std::sqrt(kTargetMinPixels / area);
+    } else if (area > kTargetMaxPixels) {
+        scale = std::sqrt(kTargetMaxPixels / area);
+    }
+
+    int aw = std::max(64, static_cast<int>(std::lround((w * scale) / 16.0)) * 16);
+    int ah = std::max(64, static_cast<int>(std::lround((h * scale) / 16.0)) * 16);
+    while (static_cast<std::int64_t>(aw) * static_cast<std::int64_t>(ah) < kMinPixels) {
+        if (aw <= ah) {
+            aw += 16;
+        } else {
+            ah += 16;
+        }
+    }
+    while (static_cast<std::int64_t>(aw) * static_cast<std::int64_t>(ah) > kMaxPixels && aw > 64 && ah > 64) {
+        if (aw >= ah) {
+            aw -= 16;
+        } else {
+            ah -= 16;
+        }
+    }
+    return QStringLiteral("%1x%2").arg(aw).arg(ah);
 }
 
 bool isLocalHostUrl(const QUrl& url)
@@ -46,22 +96,31 @@ QString extractApiErrorMessage(const QByteArray& raw, const QString& fallbackErr
     const QJsonDocument doc = QJsonDocument::fromJson(raw);
     if (doc.isObject()) {
         const QJsonObject root = doc.object();
-        const QString code = root.value(QStringLiteral("code")).toString();
-        const QString msg = root.value(QStringLiteral("message")).toString();
-        if (!msg.isEmpty()) {
-            return code.isEmpty() ? msg : QStringLiteral("[%1] %2").arg(code, msg);
-        }
         const QJsonObject errObj = root.value(QStringLiteral("error")).toObject();
         const QString errMsg = errObj.value(QStringLiteral("message")).toString();
         if (!errMsg.isEmpty()) {
             const QString errCode = errObj.value(QStringLiteral("code")).toString();
             return errCode.isEmpty() ? errMsg : QStringLiteral("[%1] %2").arg(errCode, errMsg);
         }
+        // 火山方舟 /images/generations 单图失败结构：data[i].error.{code, message}
+        const QJsonArray dataArr = root.value(QStringLiteral("data")).toArray();
+        for (const QJsonValue& itemVal : dataArr) {
+            const QJsonObject itemErr = itemVal.toObject().value(QStringLiteral("error")).toObject();
+            const QString itemMsg = itemErr.value(QStringLiteral("message")).toString();
+            if (!itemMsg.isEmpty()) {
+                const QString itemCode = itemErr.value(QStringLiteral("code")).toString();
+                return itemCode.isEmpty() ? itemMsg : QStringLiteral("[%1] %2").arg(itemCode, itemMsg);
+            }
+        }
+        const QString msg = root.value(QStringLiteral("message")).toString();
+        if (!msg.isEmpty()) {
+            const QString code = root.value(QStringLiteral("code")).toString();
+            return code.isEmpty() ? msg : QStringLiteral("[%1] %2").arg(code, msg);
+        }
     }
     return fallbackError;
 }
 
-// 从多种主流响应结构中提取返回图像（URL 或 Base64）
 struct ExtractedImageRef {
     QString url;
     QByteArray rawBytes;
@@ -71,41 +130,7 @@ ExtractedImageRef extractImageFromResponse(const QJsonObject& root)
 {
     ExtractedImageRef out;
 
-    // 1. 阿里云百炼 DashScope qwen-image-3.0-pro 多模态响应：
-    //    output.choices[0].message.content[*].image
-    const QJsonObject outputObj = root.value(QStringLiteral("output")).toObject();
-    const QJsonArray choices = outputObj.value(QStringLiteral("choices")).toArray();
-    for (const QJsonValue& choiceVal : choices) {
-        const QJsonObject msgObj = choiceVal.toObject().value(QStringLiteral("message")).toObject();
-        const QJsonArray contentArr = msgObj.value(QStringLiteral("content")).toArray();
-        for (const QJsonValue& itemVal : contentArr) {
-            const QString imgStr = itemVal.toObject().value(QStringLiteral("image")).toString().trimmed();
-            if (imgStr.isEmpty()) {
-                continue;
-            }
-            if (imgStr.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)
-                || imgStr.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)) {
-                out.url = imgStr;
-                return out;
-            }
-            out.rawBytes = decodeDataUriOrBase64(imgStr);
-            if (!out.rawBytes.isEmpty()) {
-                return out;
-            }
-        }
-    }
-
-    // 2. DashScope ImageSynthesis 兼容：output.results[0].url
-    const QJsonArray results = outputObj.value(QStringLiteral("results")).toArray();
-    for (const QJsonValue& rVal : results) {
-        const QString urlStr = rVal.toObject().value(QStringLiteral("url")).toString().trimmed();
-        if (!urlStr.isEmpty()) {
-            out.url = urlStr;
-            return out;
-        }
-    }
-
-    // 3. OpenAI 兼容格式：data[0].b64_json / data[0].url
+    // 火山方舟 /api/v3/images/generations 响应：data[0].b64_json / data[0].url
     const QJsonArray dataArr = root.value(QStringLiteral("data")).toArray();
     for (const QJsonValue& dVal : dataArr) {
         const QJsonObject dObj = dVal.toObject();
@@ -121,19 +146,6 @@ ExtractedImageRef extractImageFromResponse(const QJsonObject& root)
             out.url = urlStr;
             return out;
         }
-    }
-
-    // 4. 通用自定义 REST 格式：image_base64 / image_url
-    const QString directB64 = root.value(QStringLiteral("image_base64")).toString().trimmed();
-    if (!directB64.isEmpty()) {
-        out.rawBytes = decodeDataUriOrBase64(directB64);
-        if (!out.rawBytes.isEmpty()) {
-            return out;
-        }
-    }
-    const QString directUrl = root.value(QStringLiteral("image_url")).toString().trimmed();
-    if (!directUrl.isEmpty()) {
-        out.url = directUrl;
     }
     return out;
 }
@@ -173,7 +185,7 @@ void OnlineApiRestorationProvider::submitRestore(const AiRestoreRequest& request
             false,
             {},
             request.roiBounds,
-            QStringLiteral("请先在「设置(T)」中配置有效的在线 AI 修复 API 地址"),
+            QStringLiteral("请先在「AI 配置」中配置有效的火山方舟图像修复接口地址"),
             {}
         });
         return;
@@ -185,71 +197,42 @@ void OnlineApiRestorationProvider::submitRestore(const AiRestoreRequest& request
             false,
             {},
             request.roiBounds,
-            QStringLiteral("请先在「设置(T) -> AI 配置」中配置 %1 的 API Key").arg(m_config.model),
+            QStringLiteral("请先在「AI 配置」中配置火山方舟 ARK API Key"),
             {}
         });
         return;
     }
 
     const QString modelName = m_config.model.trimmed().isEmpty()
-        ? QStringLiteral("qwen-image-3.0-pro")
+        ? QStringLiteral("doubao-seedream-5-5-261028")
         : m_config.model.trimmed();
 
+    // 火山方舟豆包 Seedream 5.5 (/api/v3/images/generations) 图像编辑协议：
+    // - 支持 Base64 Data URI 单图/多图参考（image 字段），显式 WxH 分辨率，关闭平台水印
+    // - 注意：Seedream 5.x 不支持 4.x 遗留参数 sequential_image_generation，切勿传递
+    const QString roiMime = request.roiImageMimeType.trimmed().isEmpty()
+        ? QStringLiteral("image/png")
+        : request.roiImageMimeType.trimmed();
+    const QString roiDataUri = QStringLiteral("data:%1;base64,%2")
+                                   .arg(roiMime, QString::fromLatin1(request.roiImagePng.toBase64()));
+
     QJsonObject body;
-    if (shouldUseDashScopeMultimodal(m_config, url)) {
-        // 阿里云百炼 DashScope qwen-image-3.0-pro 原生多模态编辑协议
-        QJsonArray contentArr;
-
-        QJsonObject roiItem;
-        roiItem[QStringLiteral("image")] = QStringLiteral("data:image/png;base64,")
-            + QString::fromLatin1(request.roiImagePng.toBase64());
-        contentArr.append(roiItem);
-
-        if (!request.maskImagePng.isEmpty()) {
-            QJsonObject maskItem;
-            maskItem[QStringLiteral("image")] = QStringLiteral("data:image/png;base64,")
-                + QString::fromLatin1(request.maskImagePng.toBase64());
-            contentArr.append(maskItem);
-        }
-
-        QJsonObject textItem;
-        textItem[QStringLiteral("text")] = request.prompt;
-        contentArr.append(textItem);
-
-        QJsonObject userMsg;
-        userMsg[QStringLiteral("role")] = QStringLiteral("user");
-        userMsg[QStringLiteral("content")] = contentArr;
-
-        QJsonArray messages;
-        messages.append(userMsg);
-
-        QJsonObject inputObj;
-        inputObj[QStringLiteral("messages")] = messages;
-
-        QJsonObject paramsObj;
-        paramsObj[QStringLiteral("n")] = 1;
-        paramsObj[QStringLiteral("watermark")] = false;
-        paramsObj[QStringLiteral("prompt_extend")] = false;
-        if (request.apiImageSize.isValid() && !request.apiImageSize.isEmpty()) {
-            paramsObj[QStringLiteral("size")] = QStringLiteral("%1*%2")
-                .arg(request.apiImageSize.width())
-                .arg(request.apiImageSize.height());
-        }
-        if (!request.negativePrompt.trimmed().isEmpty()) {
-            paramsObj[QStringLiteral("negative_prompt")] = request.negativePrompt.trimmed();
-        }
-
-        body[QStringLiteral("model")] = modelName;
-        body[QStringLiteral("input")] = inputObj;
-        body[QStringLiteral("parameters")] = paramsObj;
+    body[QStringLiteral("model")] = modelName;
+    body[QStringLiteral("prompt")] = request.prompt;
+    if (!request.maskImagePng.isEmpty()) {
+        const QString maskMime = request.maskImageMimeType.trimmed().isEmpty()
+            ? QStringLiteral("image/png")
+            : request.maskImageMimeType.trimmed();
+        const QString maskDataUri = QStringLiteral("data:%1;base64,%2")
+                                        .arg(maskMime, QString::fromLatin1(request.maskImagePng.toBase64()));
+        body[QStringLiteral("image")] = QJsonArray{roiDataUri, maskDataUri};
     } else {
-        // 通用自定义 REST 兼容协议
-        body[QStringLiteral("model")] = modelName;
-        body[QStringLiteral("prompt")] = request.prompt;
-        body[QStringLiteral("strength")] = request.strength;
-        body[QStringLiteral("image_base64")] = QString::fromLatin1(request.roiImagePng.toBase64());
-        body[QStringLiteral("mask_base64")] = QString::fromLatin1(request.maskImagePng.toBase64());
+        body[QStringLiteral("image")] = roiDataUri;
     }
+    body[QStringLiteral("size")] = normalizeSeedreamSizeString(request.apiImageSize);
+    body[QStringLiteral("output_format")] = QStringLiteral("png");
+    body[QStringLiteral("response_format")] = QStringLiteral("url");
+    body[QStringLiteral("watermark")] = false;
 
     QNetworkRequest netReq(url);
     netReq.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/json"));
@@ -287,6 +270,7 @@ void OnlineApiRestorationProvider::submitRestore(const AiRestoreRequest& request
         const QByteArray raw = reply->readAll();
         const QNetworkReply::NetworkError netErr = reply->error();
         const QString errStr = reply->errorString();
+        const QString headerReqId = QString::fromUtf8(reply->rawHeader("x-request-id")).trimmed();
         reply->deleteLater();
 
         if (wasCancelled) {
@@ -298,23 +282,29 @@ void OnlineApiRestorationProvider::submitRestore(const AiRestoreRequest& request
         if (netErr != QNetworkReply::NoError) {
             const QString detail = extractApiErrorMessage(raw, errStr);
             emit progressChanged(100, QStringLiteral("AI 修复失败"));
-            emit completed(AiRestoreResult{false, {}, m_pendingRoi, detail, {}});
+            emit completed(AiRestoreResult{false, {}, m_pendingRoi, detail, headerReqId});
             return;
         }
 
         const QJsonDocument respDoc = QJsonDocument::fromJson(raw);
         if (!respDoc.isObject()) {
             emit progressChanged(100, QStringLiteral("AI 修复失败"));
-            emit completed(AiRestoreResult{false, {}, m_pendingRoi, QStringLiteral("在线 API 返回内容非有效 JSON"), {}});
+            emit completed(AiRestoreResult{false, {}, m_pendingRoi, QStringLiteral("在线 API 返回内容非有效 JSON"), headerReqId});
             return;
         }
 
         const QJsonObject root = respDoc.object();
-        const QString requestId = root.value(QStringLiteral("request_id")).toString();
+        QString requestId = root.value(QStringLiteral("id")).toString();
+        if (requestId.isEmpty()) {
+            requestId = root.value(QStringLiteral("request_id")).toString();
+        }
+        if (requestId.isEmpty()) {
+            requestId = headerReqId;
+        }
 
-        // DashScope 偶尔在 HTTP 200 中携带错误 code/message
-        if (root.contains(QStringLiteral("code")) && !root.value(QStringLiteral("code")).toString().isEmpty()
-            && !root.contains(QStringLiteral("output"))) {
+        const bool hasTopLevelError = root.value(QStringLiteral("error")).isObject()
+            && !root.value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString().isEmpty();
+        if (hasTopLevelError) {
             const QString detail = extractApiErrorMessage(raw, QStringLiteral("AI 服务返回业务错误"));
             emit progressChanged(100, QStringLiteral("AI 修复失败"));
             emit completed(AiRestoreResult{false, {}, m_pendingRoi, detail, requestId});
@@ -333,12 +323,14 @@ void OnlineApiRestorationProvider::submitRestore(const AiRestoreRequest& request
             return;
         }
 
+        const QString fallbackErr = QStringLiteral("在线 API 响应中未找到生成的修复图像（请核对火山方舟模型 ID 与接口地址）");
+        const QString detail = extractApiErrorMessage(raw, fallbackErr);
         emit progressChanged(100, QStringLiteral("AI 修复失败"));
         emit completed(AiRestoreResult{
             false,
             {},
             m_pendingRoi,
-            QStringLiteral("在线 API 响应中未找到生成的修复图像（请核对模型名称与接口协议）"),
+            detail,
             requestId
         });
     });

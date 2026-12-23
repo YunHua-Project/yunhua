@@ -9,9 +9,9 @@
 
 namespace yh::ai {
 
-// 基于 Qt6::Network 的在线 AI 自动修复 REST 客户端实现：
-// - 默认完整支持阿里云百炼 DashScope「qwen-image-3.0-pro」多模态图像编辑接口（原图 + 黑白修复蒙版 + 修复提示词）
-// - 自动解析 DashScope 返回的临时签名图像 URL 并异步下载图像字节流，同时兼容 Base64 Data URI 与自定义 REST 接口
+// 基于 Qt6::Network 的火山引擎方舟豆包 Seedream 5.5 图像修复异步客户端：
+// - 对接火山方舟 /api/v3/images/generations 接口（原图 Data URI + 修复提示词 + WxH 分辨率 + watermark=false）
+// - 自动解析返回的临时签名图像 URL 并异步下载图像字节流，同时支持 b64_json 直接解码
 class OnlineApiRestorationProvider final : public IAiRestorationProvider {
     Q_OBJECT
 

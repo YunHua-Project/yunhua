@@ -1,5 +1,7 @@
 #include "app/AppShellWindow.h"
 
+#include "book/BookDocument.h"
+#include "document/Document.h"
 #include "modules/ancient_book_restore/AncientBookRestoreWorkspace.h"
 #include "modules/home/HomeWorkspace.h"
 #include "modules/painting_restore/PaintingRestoreWorkspace.h"
@@ -67,13 +69,13 @@ AppShellWindow::AppShellWindow(QWidget* parent)
     registerWorkspace(WorkspaceDescriptor{
         core::WorkspaceId::AncientBookRestore,
         QStringLiteral("云画 - 古籍修复"),
-        false,
         true,
-        QSize(1280, 780),
-        QSize(960, 640),
+        true,
+        QSize(1420, 840),
+        QSize(1024, 680),
         m_ancientBookWorkspace,
-        nullptr,
-        nullptr,
+        [this](QMenuBar* bar) { m_ancientBookWorkspace->populateMenuBar(bar); },
+        [this]() { return m_ancientBookWorkspace->isDocumentModified(); },
         nullptr
     });
 
@@ -119,6 +121,8 @@ AppShellWindow::AppShellWindow(QWidget* parent)
 
     connect(m_ancientBookWorkspace, &mod::AncientBookRestoreWorkspace::returnHomeRequested,
             this, [this]() { navigateTo(core::WorkspaceId::Home); });
+    connect(m_ancientBookWorkspace, &mod::AncientBookRestoreWorkspace::modifiedStateChanged,
+            this, [this](bool) { updateWindowTitle(); });
     connect(m_ancientBookTutorial, &mod::TutorialWorkspace::returnHomeRequested,
             this, [this]() { navigateTo(core::WorkspaceId::Home); });
     connect(m_paintingTutorial, &mod::TutorialWorkspace::returnHomeRequested,
@@ -206,6 +210,13 @@ void AppShellWindow::updateWindowTitle()
     QString title = desc.baseTitle;
     if (m_currentId == core::WorkspaceId::PaintingRestore && m_paintingWorkspace && m_paintingWorkspace->document()) {
         const QString fp = m_paintingWorkspace->document()->filePath();
+        if (!fp.isEmpty()) {
+            title += QStringLiteral(" - ") + QFileInfo(fp).fileName();
+        }
+    } else if (m_currentId == core::WorkspaceId::AncientBookRestore
+               && m_ancientBookWorkspace
+               && m_ancientBookWorkspace->document()) {
+        const QString fp = m_ancientBookWorkspace->document()->filePath();
         if (!fp.isEmpty()) {
             title += QStringLiteral(" - ") + QFileInfo(fp).fileName();
         }

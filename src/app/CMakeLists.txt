@@ -72,8 +72,22 @@ if(WIN32)
     )
 endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/resources/models")
+    add_custom_command(TARGET yunhua POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${CMAKE_SOURCE_DIR}/resources/models"
+            "$<TARGET_FILE_DIR:yunhua>/models"
+        COMMENT "Deploying offline ONNX models for yunhua..."
+    )
+endif()
+
 include(GNUInstallDirs)
 install(TARGETS yunhua
     BUNDLE DESTINATION .
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
+if(EXISTS "${CMAKE_SOURCE_DIR}/resources/models")
+    install(DIRECTORY "${CMAKE_SOURCE_DIR}/resources/models"
+        DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()
