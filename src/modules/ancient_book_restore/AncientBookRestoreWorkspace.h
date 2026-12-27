@@ -55,10 +55,12 @@ public:
         QString* errorOut = nullptr,
         io::ProjectSaveStats* statsOut = nullptr);
     bool exportActivePageToFile(const QString& filePath, QString* errorOut = nullptr);
+    bool sortPagesByName();
 
-    // 古籍展平修正（基于 devworld/flattener 离线 ONNX 模型：gate / orient / dewarp + 自适应锐化）
+    // 古籍展平修正（基于 devworld/flattener 离线 ONNX 模型：gate / orient / dewarp + 自适应锐化）及黑白扫描图转换
     bool runAutoRectifyActivePage(QString* errorOut = nullptr);
     bool runAutoRectifyActivePage(const algo::BookCorrectionOptions& options, QString* errorOut = nullptr);
+    bool runBlackWhiteScanActivePage(QString* errorOut = nullptr);
     bool resetActivePageRectification();
 
     // 古籍文字识别与版面排布框选（完整移植自 xuandu：PP-OCRv5 ONNX + 传统 CV 平滑回退）

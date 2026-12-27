@@ -266,28 +266,37 @@ BookPageStripWidget::BookPageStripWidget(QWidget* parent)
     m_scrollArea->setWidget(m_stripContent);
     root->addWidget(m_scrollArea, 1);
 
-    // 右侧 +/- 快捷操作条（视觉风格与书画底部栏一致）
+    // 右侧 +/-/排序 快捷操作条（视觉风格与书画底部栏一致）
     auto* actionCol = new QVBoxLayout();
     actionCol->setContentsMargins(0, 0, 0, 0);
-    actionCol->setSpacing(5);
+    actionCol->setSpacing(4);
 
     m_addButton = new QPushButton(QStringLiteral("+"), this);
     m_addButton->setObjectName(QStringLiteral("bookStripAddPageButton"));
     m_addButton->setToolTip(QStringLiteral("打开并添加古籍图片"));
-    m_addButton->setFixedSize(28, 56);
+    m_addButton->setFixedSize(40, 38);
     m_addButton->setCursor(Qt::PointingHandCursor);
     connect(m_addButton, &QPushButton::clicked, this, &BookPageStripWidget::addImagesRequested);
 
     m_removeButton = new QPushButton(QStringLiteral("-"), this);
     m_removeButton->setObjectName(QStringLiteral("bookStripRemovePageButton"));
     m_removeButton->setToolTip(QStringLiteral("删除当前选中页面"));
-    m_removeButton->setFixedSize(28, 56);
+    m_removeButton->setFixedSize(40, 38);
     m_removeButton->setCursor(Qt::PointingHandCursor);
     m_removeButton->setEnabled(false);
     connect(m_removeButton, &QPushButton::clicked, this, &BookPageStripWidget::removeActivePageRequested);
 
+    m_sortButton = new QPushButton(QStringLiteral("排序"), this);
+    m_sortButton->setObjectName(QStringLiteral("bookStripSortPagesButton"));
+    m_sortButton->setToolTip(QStringLiteral("按名称升序排序（通用名称排序）"));
+    m_sortButton->setFixedSize(40, 38);
+    m_sortButton->setCursor(Qt::PointingHandCursor);
+    m_sortButton->setEnabled(false);
+    connect(m_sortButton, &QPushButton::clicked, this, &BookPageStripWidget::sortPagesByNameRequested);
+
     actionCol->addWidget(m_addButton);
     actionCol->addWidget(m_removeButton);
+    actionCol->addWidget(m_sortButton);
     root->addLayout(actionCol);
 
     setStyleSheet(QStringLiteral(R"(
@@ -315,10 +324,22 @@ BookPageStripWidget::BookPageStripWidget(QWidget* parent)
             font-size: 16px;
             font-weight: 600;
         }
-        QPushButton#bookStripAddPageButton:hover, QPushButton#bookStripRemovePageButton:hover {
+        QPushButton#bookStripSortPagesButton {
+            background-color: #363636;
+            color: #DCDCDC;
+            border: 1px solid #4D4D4D;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 0px;
+        }
+        QPushButton#bookStripAddPageButton:hover,
+        QPushButton#bookStripRemovePageButton:hover,
+        QPushButton#bookStripSortPagesButton:hover {
             background-color: #464646;
         }
-        QPushButton#bookStripRemovePageButton:disabled {
+        QPushButton#bookStripRemovePageButton:disabled,
+        QPushButton#bookStripSortPagesButton:disabled {
             color: #666666;
             background-color: #2C2C2C;
         }
@@ -382,6 +403,7 @@ void BookPageStripWidget::rebuildCards()
 
     m_emptyHintLabel->setVisible(count == 0);
     m_removeButton->setEnabled(count > 0 && activeIdx >= 0);
+    m_sortButton->setEnabled(count > 1);
 
     if (!m_document || count == 0) {
         return;
@@ -439,6 +461,7 @@ void BookPageStripWidget::updateActiveCardHighlight()
 {
     const int activeIdx = m_document ? m_document->activePageIndex() : -1;
     m_removeButton->setEnabled(m_document && m_document->pageCount() > 0 && activeIdx >= 0);
+    m_sortButton->setEnabled(m_document && m_document->pageCount() > 1);
 
     for (std::size_t i = 0; i < m_cards.size(); ++i) {
         const bool isAct = (static_cast<int>(i) == activeIdx);

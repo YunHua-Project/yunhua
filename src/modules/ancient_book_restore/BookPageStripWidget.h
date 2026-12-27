@@ -19,7 +19,7 @@ class BookPageCardWidget;
 
 // 底部无组横向古籍页面条组件：
 // - 纯单行有序页面序列（无 PS 组概念）
-// - 点击选中页面后画布仅显示该页面；支持拖拽排序、单卡删除与 +/- 快捷管理
+// - 点击选中页面后画布仅显示该页面；支持拖拽排序、按名称一键升序排序、单卡删除与 +/- 快捷管理
 class BookPageStripWidget : public QWidget {
     Q_OBJECT
 
@@ -32,6 +32,7 @@ public:
 signals:
     void addImagesRequested();
     void removeActivePageRequested();
+    void sortPagesByNameRequested();
 
 protected:
     bool event(QEvent* event) override;
@@ -48,6 +49,7 @@ private:
     QLabel* m_emptyHintLabel = nullptr;
     QPushButton* m_addButton = nullptr;
     QPushButton* m_removeButton = nullptr;
+    QPushButton* m_sortButton = nullptr;
     double m_lastThumbDpr = 0.0;
     std::vector<BookPageCardWidget*> m_cards;
 };

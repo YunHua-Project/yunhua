@@ -3,6 +3,7 @@
 #include "ai/OnlineApiCalligraphyProvider.h"
 #include "ai/OnlineApiRestorationProvider.h"
 #include "ai/OnlineApiRestorePromptProvider.h"
+#include "algo/book/BookScanEnhanceOps.h"
 #include "algo/book/BookTextLayoutOps.h"
 #include "book/BookDocument.h"
 #include "book/BookPage.h"
@@ -248,6 +249,8 @@ AncientBookRestoreWorkspace::AncientBookRestoreWorkspace(QWidget* parent)
             this, &AncientBookRestoreWorkspace::onOpenImages);
     connect(m_pageStrip, &BookPageStripWidget::removeActivePageRequested,
             this, [this]() { m_document->removeActivePage(); });
+    connect(m_pageStrip, &BookPageStripWidget::sortPagesByNameRequested,
+            this, [this]() { sortPagesByName(); });
 
     connect(m_inspector, &BookInspectorPanel::openImagesRequested,
             this, &AncientBookRestoreWorkspace::onOpenImages);
@@ -255,10 +258,14 @@ AncientBookRestoreWorkspace::AncientBookRestoreWorkspace(QWidget* parent)
             this, [this](int fromIdx, int toIdx) { m_document->movePage(fromIdx, toIdx); });
     connect(m_inspector, &BookInspectorPanel::deleteActivePageRequested,
             this, [this]() { m_document->removeActivePage(); });
+    connect(m_inspector, &BookInspectorPanel::sortPagesByNameRequested,
+            this, [this]() { sortPagesByName(); });
 
-    // 古籍展平修正面板信号联动（devworld/flattener）
+    // 古籍展平修正与黑白扫描图面板信号联动
     connect(m_inspector, &BookInspectorPanel::rectifyAutoRequested,
             this, [this]() { runAutoRectifyActivePage(); });
+    connect(m_inspector, &BookInspectorPanel::rectifyBwScanRequested,
+            this, [this]() { runBlackWhiteScanActivePage(); });
     connect(m_inspector, &BookInspectorPanel::rectifyResetRequested,
             this, [this]() { resetActivePageRectification(); });
 
@@ -340,11 +347,19 @@ bool AncientBookRestoreWorkspace::isDocumentModified() const
     return m_document ? m_document->isModified() : false;
 }
 
+bool AncientBookRestoreWorkspace::sortPagesByName()
+{
+    if (!m_document) {
+        return false;
+    }
+    if (m_inspector) {
+        m_inspector->commitPendingPageNameEdit();
+    }
+    return m_document->sortPagesByName();
+}
+
 void AncientBookRestoreWorkspace::setActiveTool(BookToolId id)
 {
-    const bool switchingToRectify = (id == BookToolId::Rectify && m_activeTool != BookToolId::Rectify);
-    const bool switchingToTextDetect = (id == BookToolId::TextDetect && m_activeTool != BookToolId::TextDetect);
-
     m_activeTool = id;
     if (m_inspector) {
         m_inspector->setActiveTool(id);
@@ -353,33 +368,6 @@ void AncientBookRestoreWorkspace::setActiveTool(BookToolId id)
         m_sceneAdapter->setActiveTool(id);
     }
     syncToolButtons(id);
-
-    // 点击「修正」工具按钮时，若当前选中页面尚未修正，自动执行 Flattener 展平流水线
-    if (switchingToRectify && m_document) {
-        if (auto page = m_document->activePage()) {
-            if (!page->rectifyState().applied) {
-                runAutoRectifyActivePage();
-            } else if (m_inspector) {
-                const QString summary = page->rectifyState().statusSummary.isEmpty()
-                    ? QStringLiteral("当前页面已完成展平修正，可随时恢复原始扫描图。")
-                    : page->rectifyState().statusSummary;
-                m_inspector->setRectifyStatus(summary, false);
-            }
-        } else if (m_inspector) {
-            m_inspector->setRectifyStatus(QStringLiteral("请先打开古籍图片，再点击「修正」。"), true);
-        }
-    }
-
-    // 点击「文字识别」工具按钮时，若当前页面尚未识别文字框，自动执行文字排布框选
-    if (switchingToTextDetect && m_document) {
-        if (auto page = m_document->activePage()) {
-            if (page->textLayoutState().boxes.empty() && page->textLayoutState().detectorBackend.isEmpty()) {
-                runTextLayoutDetectionActivePage();
-            }
-        } else if (m_inspector) {
-            m_inspector->setTextDetectStatus(QStringLiteral("请先打开古籍图片，再点击「文字识别」。"), true);
-        }
-    }
 
     // 点击「书法识别」或「古籍修复」工具时刷新当前火山方舟 AI 配置状态
     if (id == BookToolId::Calligraphy || id == BookToolId::Restore) {
@@ -458,6 +446,14 @@ void AncientBookRestoreWorkspace::populateMenuBar(QMenuBar* menuBar)
         if (m_document->activePageIndex() >= 0 && m_document->activePageIndex() + 1 < m_document->pageCount()) {
             m_document->movePage(m_document->activePageIndex(), m_document->activePageIndex() + 1);
         }
+    });
+
+    QAction* sortByNameAct = editMenu->addAction(QStringLiteral("按名称排序页面"));
+    sortByNameAct->setObjectName(QStringLiteral("bookSortPagesByNameMenuAction"));
+    sortByNameAct->setEnabled(m_document->pageCount() > 1);
+    connect(sortByNameAct, &QAction::triggered, this, [this]() { sortPagesByName(); });
+    connect(m_document, &book::BookDocument::pagesChanged, sortByNameAct, [this, sortByNameAct]() {
+        sortByNameAct->setEnabled(m_document && m_document->pageCount() > 1);
     });
 
     editMenu->addSeparator();
@@ -1210,6 +1206,111 @@ bool AncientBookRestoreWorkspace::runAutoRectifyActivePage(
     return true;
 }
 
+bool AncientBookRestoreWorkspace::runBlackWhiteScanActivePage(QString* errorOut)
+{
+    if (!m_document) {
+        return false;
+    }
+    const int pageIdx = m_document->activePageIndex();
+    auto page = m_document->activePage();
+    if (!page || pageIdx < 0 || !page->displayDeviceForRead()) {
+        const QString msg = QStringLiteral("当前没有选中的古籍页面，无法转换为黑白扫描图。");
+        if (m_inspector) {
+            m_inspector->setRectifyStatus(msg, true);
+        }
+        if (errorOut) {
+            *errorOut = msg;
+        }
+        return false;
+    }
+
+    QElapsedTimer timer;
+    timer.start();
+
+    const QSize pageSize = page->pageSize();
+    auto dispDev = page->displayDeviceForRead()->cloneShallow();
+
+    if (m_inspector) {
+        m_inspector->setRectifyBusy(true);
+    }
+
+    algo::BookBwScanResult scanRes;
+    std::shared_ptr<core::TiledPyramid> builtOutPyr;
+    std::atomic<bool> cancelFlag{false};
+
+    runBookIoOnWorker(
+        this,
+        QStringLiteral("黑白扫描图"),
+        QStringLiteral("正在去除发黄阴影并生成黑白扫描图..."),
+        [&](const io::ProjectProgressFn& progressFn) {
+            scanRes = algo::runBookBlackWhiteScan(
+                *dispDev,
+                pageSize,
+                algo::BookBwScanOptions{},
+                [&](const QString& stage, double fraction) {
+                    if (progressFn) {
+                        progressFn(static_cast<int>(std::lround(fraction * 90.0)), stage);
+                    }
+                },
+                &cancelFlag);
+            if (scanRes.cancelled) {
+                return false;
+            }
+            if (scanRes.ok && scanRes.outputDevice && scanRes.outputSize.isValid()) {
+                if (progressFn) {
+                    progressFn(95, QStringLiteral("正在更新页面显示..."));
+                }
+                builtOutPyr = std::make_shared<core::TiledPyramid>(scanRes.outputDevice);
+                builtOutPyr->rebuildAll(scanRes.outputSize);
+            }
+            if (progressFn) {
+                progressFn(100, QStringLiteral("黑白扫描图生成完成"));
+            }
+            return scanRes.ok && builtOutPyr != nullptr;
+        },
+        &cancelFlag);
+
+    if (m_inspector) {
+        m_inspector->setRectifyBusy(false);
+    }
+
+    if (scanRes.cancelled || cancelFlag.load(std::memory_order_acquire)) {
+        if (m_inspector) {
+            m_inspector->setRectifyStatus(QStringLiteral("已取消黑白扫描转换。"), false);
+        }
+        return false;
+    }
+
+    if (!scanRes.ok || !builtOutPyr) {
+        const QString err = scanRes.errorMessage.isEmpty()
+            ? QStringLiteral("黑白扫描图转换失败，已保留当前图像。")
+            : scanRes.errorMessage;
+        if (m_inspector) {
+            m_inspector->setRectifyStatus(err, true);
+        }
+        if (errorOut) {
+            *errorOut = err;
+        }
+        return false;
+    }
+
+    m_document->applyPageRestoredImage(
+        pageIdx,
+        std::move(builtOutPyr),
+        scanRes.outputSize,
+        QStringLiteral("转为黑白扫描图"));
+
+    if (m_inspector) {
+        m_inspector->setRectifyStatus(
+            QStringLiteral("已转换为黑白扫描图（%1×%2 px，耗时 %3 ms），支持撤销或恢复原始扫描图。")
+                .arg(scanRes.outputSize.width())
+                .arg(scanRes.outputSize.height())
+                .arg(timer.elapsed()),
+            false);
+    }
+    return true;
+}
+
 bool AncientBookRestoreWorkspace::resetActivePageRectification()
 {
     if (!m_document) {
@@ -1433,21 +1534,40 @@ bool AncientBookRestoreWorkspace::openBindingDialog()
         ? m_document->activePage()->dpi()
         : 300.0;
 
+    const book::BookBindingConfig initCfg = m_document->bindingConfig();
+    book::BookBindingComposeOptions initOrder;
+    initOrder.rightToLeft = initCfg.rightToLeft;
+    initOrder.topToBottom = initCfg.topToBottom;
+
     BookBindingDialog dlg(
         std::move(inputs),
         defaultDialogDirectory(),
         defaultBookBaseName(),
         dpi,
+        initOrder,
         this);
     dlg.exec();
 
     if (!dlg.lastExportDirectory().isEmpty()) {
         m_lastDialogDir = dlg.lastExportDirectory();
     }
-    if (dlg.hasSelectedStyle()) {
+    {
         book::BookBindingConfig cfg = m_document->bindingConfig();
-        if (cfg.style != dlg.selectedStyle()) {
+        const book::BookBindingComposeOptions finalOrder = dlg.composeOptions();
+        bool changed = false;
+        if (dlg.hasSelectedStyle() && cfg.style != dlg.selectedStyle()) {
             cfg.style = dlg.selectedStyle();
+            changed = true;
+        }
+        if (cfg.rightToLeft != finalOrder.rightToLeft) {
+            cfg.rightToLeft = finalOrder.rightToLeft;
+            changed = true;
+        }
+        if (cfg.topToBottom != finalOrder.topToBottom) {
+            cfg.topToBottom = finalOrder.topToBottom;
+            changed = true;
+        }
+        if (changed) {
             m_document->setBindingConfig(cfg);
         }
     }
@@ -1480,7 +1600,9 @@ bool AncientBookRestoreWorkspace::composeAndExportBinding(
         ? m_document->activePage()->dpi()
         : 300.0;
     const auto stamps = book::BookBindingComposer::prepareGlyphStamps();
-    const auto res = book::BookBindingComposer::compose(style, inputs, {}, nullptr, stamps);
+    const book::BookBindingConfig& cfg = m_document->bindingConfig();
+    const book::BookBindingComposeOptions orderOpts{cfg.rightToLeft, cfg.topToBottom};
+    const auto res = book::BookBindingComposer::compose(style, inputs, {}, nullptr, stamps, orderOpts);
     if (!res.ok || res.image.isNull()) {
         if (errorOut) {
             *errorOut = res.errorMessage.isEmpty() ? QStringLiteral("装帧合成失败。") : res.errorMessage;

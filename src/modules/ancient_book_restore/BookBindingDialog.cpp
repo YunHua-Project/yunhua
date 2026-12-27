@@ -23,6 +23,7 @@
 #include <QResizeEvent>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSignalBlocker>
 #include <QStackedWidget>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -175,12 +176,14 @@ BookBindingDialog::BookBindingDialog(
     QString defaultSaveDir,
     QString defaultBaseName,
     double defaultDpi,
+    book::BookBindingComposeOptions initialOrder,
     QWidget* parent)
     : QDialog(parent)
     , m_pages(std::move(pages))
     , m_defaultSaveDir(std::move(defaultSaveDir))
     , m_defaultBaseName(std::move(defaultBaseName))
     , m_defaultDpi(defaultDpi > 0.0 ? defaultDpi : 300.0)
+    , m_composeOptions(initialOrder)
 {
     setObjectName(QStringLiteral("bookBindingDialog"));
     setWindowTitle(QStringLiteral("古籍装帧"));
@@ -234,6 +237,15 @@ BookBindingDialog::BookBindingDialog(
         updatePreviewDisplay(false);
     });
     headerLay->addWidget(m_zoomToggleBtn);
+
+    m_orderToggleBtn = new QPushButton(header);
+    m_orderToggleBtn->setObjectName(QStringLiteral("bookBindingOrderToggleBtn"));
+    m_orderToggleBtn->setProperty("role", QStringLiteral("bindingNavBtn"));
+    m_orderToggleBtn->setCheckable(true);
+    m_orderToggleBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_orderToggleBtn, &QPushButton::clicked, this, &BookBindingDialog::toggleBindingOrder);
+    headerLay->addWidget(m_orderToggleBtn);
+    syncOrderToggleButton();
 
     root->addWidget(header);
 
@@ -553,17 +565,19 @@ void BookBindingDialog::selectStyle(book::BookBindingStyle style)
     m_zoomToggleBtn->setVisible(false);
     m_zoomToggleBtn->setChecked(false);
     m_zoomToggleBtn->setText(QStringLiteral("100% 原图"));
+    syncOrderToggleButton();
 
     m_stack->setCurrentIndex(1);
     if (width() < 960 || height() < 600) {
         resize(std::max(width(), 980), std::max(height(), 640));
     }
 
+    const QString orderText = currentStyleOrderText();
     m_stageStack->setCurrentIndex(0);
     m_progressBar->setValue(4);
-    m_progressLabel->setText(QStringLiteral("正在准备生成%1预览...").arg(styleName));
+    m_progressLabel->setText(QStringLiteral("正在准备生成%1预览（%2）...").arg(styleName, orderText));
     m_metaLabel->setStyleSheet(QStringLiteral("color: #B8B8B8; font-size: 13px; background: transparent;"));
-    m_metaLabel->setText(QStringLiteral("待装裱共 %1 页 · 正在合成%2...").arg(m_pages.size()).arg(styleName));
+    m_metaLabel->setText(QStringLiteral("待装裱共 %1 页 · 正在合成%2（%3）...").arg(m_pages.size()).arg(styleName, orderText));
     m_exportBtn->setEnabled(false);
     m_confirmBtn->setEnabled(false);
 
@@ -574,8 +588,9 @@ void BookBindingDialog::selectStyle(book::BookBindingStyle style)
 
     const auto pagesCopy = m_pages;
     const auto stamps = m_glyphStamps;
+    const auto composeOpts = m_composeOptions;
 
-    m_worker = std::thread([this, reqId, style, pagesCopy, stamps, cancelToken]() {
+    m_worker = std::thread([this, reqId, style, pagesCopy, stamps, composeOpts, cancelToken]() {
         const auto res = book::BookBindingComposer::compose(
             style,
             pagesCopy,
@@ -596,7 +611,8 @@ void BookBindingDialog::selectStyle(book::BookBindingStyle style)
                     Qt::QueuedConnection);
             },
             cancelToken.get(),
-            stamps);
+            stamps,
+            composeOpts);
 
         QMetaObject::invokeMethod(
             this,
@@ -622,9 +638,10 @@ void BookBindingDialog::selectStyle(book::BookBindingStyle style)
                 m_exportBtn->setEnabled(true);
                 m_confirmBtn->setEnabled(true);
                 m_metaLabel->setText(
-                    QStringLiteral("共装裱 %1 页 · %2（%3 × %4 px）")
+                    QStringLiteral("共装裱 %1 页 · %2 · %3（%4 × %5 px）")
                         .arg(m_result.pageCount)
                         .arg(book::bookBindingStyleDisplayName(m_result.style))
+                        .arg(currentStyleOrderText())
                         .arg(m_result.size.width())
                         .arg(m_result.size.height()));
                 m_stageStack->setCurrentIndex(2);
@@ -643,7 +660,91 @@ void BookBindingDialog::returnToPicker()
     m_titleLabel->setText(QStringLiteral("选择古籍装帧形制"));
     m_backBtn->setVisible(false);
     m_zoomToggleBtn->setVisible(false);
+    syncOrderToggleButton();
     m_stack->setCurrentIndex(0);
+}
+
+QString BookBindingDialog::currentStyleOrderText() const
+{
+    if (!m_hasSelectedStyle) {
+        const QString horiz = m_composeOptions.rightToLeft
+            ? QStringLiteral("从右到左")
+            : QStringLiteral("从左到右");
+        const QString vert = m_composeOptions.topToBottom
+            ? QStringLiteral("从上到下")
+            : QStringLiteral("从下到上");
+        return QStringLiteral("%1 / %2").arg(horiz, vert);
+    }
+    if (book::bookBindingStyleIsHorizontal(m_selectedStyle)) {
+        return m_composeOptions.rightToLeft
+            ? QStringLiteral("从右到左")
+            : QStringLiteral("从左到右");
+    }
+    return m_composeOptions.topToBottom
+        ? QStringLiteral("从上到下")
+        : QStringLiteral("从下到上");
+}
+
+void BookBindingDialog::syncOrderToggleButton()
+{
+    if (!m_orderToggleBtn) {
+        return;
+    }
+    QSignalBlocker blocker(m_orderToggleBtn);
+    if (!m_hasSelectedStyle) {
+        m_orderToggleBtn->setText(QStringLiteral("排序：%1").arg(currentStyleOrderText()));
+        m_orderToggleBtn->setChecked(!m_composeOptions.rightToLeft || !m_composeOptions.topToBottom);
+        m_orderToggleBtn->setToolTip(
+            QStringLiteral("点击切换装帧页序（横向：从右到左 ⇄ 从左到右；纵向：从上到下 ⇄ 从下到上）"));
+        return;
+    }
+
+    if (book::bookBindingStyleIsHorizontal(m_selectedStyle)) {
+        const bool rtl = m_composeOptions.rightToLeft;
+        m_orderToggleBtn->setText(rtl ? QStringLiteral("排序：从右到左") : QStringLiteral("排序：从左到右"));
+        m_orderToggleBtn->setChecked(!rtl);
+        m_orderToggleBtn->setToolTip(
+            rtl
+                ? QStringLiteral("当前按书页顺序从右到左排列，点击切换为从左到右")
+                : QStringLiteral("当前按书页顺序从左到右排列，点击切换为从右到左"));
+    } else {
+        const bool ttb = m_composeOptions.topToBottom;
+        m_orderToggleBtn->setText(ttb ? QStringLiteral("排序：从上到下") : QStringLiteral("排序：从下到上"));
+        m_orderToggleBtn->setChecked(!ttb);
+        m_orderToggleBtn->setToolTip(
+            ttb
+                ? QStringLiteral("当前按书页顺序从上到下排列，点击切换为从下到上")
+                : QStringLiteral("当前按书页顺序从下到上排列，点击切换为从上到下"));
+    }
+}
+
+void BookBindingDialog::setComposeOptions(const book::BookBindingComposeOptions& options)
+{
+    const bool changed = (m_composeOptions.rightToLeft != options.rightToLeft)
+        || (m_composeOptions.topToBottom != options.topToBottom);
+    m_composeOptions = options;
+    syncOrderToggleButton();
+    if (changed && m_hasSelectedStyle) {
+        selectStyle(m_selectedStyle);
+    }
+}
+
+void BookBindingDialog::toggleBindingOrder()
+{
+    if (!m_hasSelectedStyle) {
+        m_composeOptions.rightToLeft = !m_composeOptions.rightToLeft;
+        m_composeOptions.topToBottom = !m_composeOptions.topToBottom;
+        syncOrderToggleButton();
+        return;
+    }
+
+    if (book::bookBindingStyleIsHorizontal(m_selectedStyle)) {
+        m_composeOptions.rightToLeft = !m_composeOptions.rightToLeft;
+    } else {
+        m_composeOptions.topToBottom = !m_composeOptions.topToBottom;
+    }
+    syncOrderToggleButton();
+    selectStyle(m_selectedStyle);
 }
 
 bool BookBindingDialog::waitForComposeFinished(int timeoutMs)

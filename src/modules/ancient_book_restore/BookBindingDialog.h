@@ -28,12 +28,16 @@ public:
         QString defaultSaveDir,
         QString defaultBaseName,
         double defaultDpi = 300.0,
+        book::BookBindingComposeOptions initialOrder = {},
         QWidget* parent = nullptr);
     ~BookBindingDialog() override;
 
     // 供 UI 与自动化测试调用的接口
     void selectStyle(book::BookBindingStyle style);
     void returnToPicker();
+    void toggleBindingOrder();
+    void setComposeOptions(const book::BookBindingComposeOptions& options);
+    book::BookBindingComposeOptions composeOptions() const noexcept { return m_composeOptions; }
     bool waitForComposeFinished(int timeoutMs = 15000);
 
     bool hasResult() const noexcept { return m_hasResult && m_result.ok && !m_result.image.isNull(); }
@@ -54,6 +58,8 @@ protected:
 private:
     QWidget* createPickerPage();
     QWidget* createPreviewPage();
+    QString currentStyleOrderText() const;
+    void syncOrderToggleButton();
     void updatePreviewDisplay(bool resetScroll);
     void cancelAndJoinWorker();
     void onExportClicked();
@@ -64,11 +70,13 @@ private:
     QString m_defaultSaveDir;
     QString m_defaultBaseName;
     double m_defaultDpi = 300.0;
+    book::BookBindingComposeOptions m_composeOptions;
 
     QPushButton* m_backBtn = nullptr;
     QLabel* m_titleLabel = nullptr;
     QLabel* m_pageCountBadge = nullptr;
     QPushButton* m_zoomToggleBtn = nullptr;
+    QPushButton* m_orderToggleBtn = nullptr;
     QStackedWidget* m_stack = nullptr;
 
     // 预览页控件

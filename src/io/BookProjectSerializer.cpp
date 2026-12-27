@@ -400,6 +400,7 @@ QJsonObject bindingConfigToJson(const book::BookBindingConfig& b)
     QJsonObject o;
     o[QStringLiteral("style")] = static_cast<int>(b.style);
     o[QStringLiteral("rightToLeft")] = b.rightToLeft;
+    o[QStringLiteral("topToBottom")] = b.topToBottom;
     o[QStringLiteral("verticalScroll")] = b.verticalScroll;
     o[QStringLiteral("marginPx")] = b.marginPx;
     o[QStringLiteral("overlapStepPx")] = b.overlapStepPx;
@@ -415,6 +416,7 @@ book::BookBindingConfig bindingConfigFromJson(const QJsonObject& o)
     const int styleRaw = std::clamp(o[QStringLiteral("style")].toInt(0), 0, 5);
     b.style = static_cast<book::BookBindingStyle>(styleRaw);
     b.rightToLeft = o[QStringLiteral("rightToLeft")].toBool(true);
+    b.topToBottom = o[QStringLiteral("topToBottom")].toBool(true);
     b.verticalScroll = o[QStringLiteral("verticalScroll")].toBool(false);
     b.marginPx = o[QStringLiteral("marginPx")].toInt(64);
     b.overlapStepPx = o[QStringLiteral("overlapStepPx")].toInt(96);

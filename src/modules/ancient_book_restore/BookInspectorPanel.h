@@ -34,6 +34,7 @@ public:
     void setDocument(book::BookDocument* document);
     void setActiveTool(BookToolId id);
     BookToolId activeTool() const noexcept { return m_activeTool; }
+    void commitPendingPageNameEdit();
 
     // 古籍修正面板状态与 Flattener 参数控制
     algo::BookCorrectionOptions rectifyOptions() const;
@@ -61,9 +62,11 @@ signals:
     void openImagesRequested();
     void movePageRequested(int fromIndex, int toIndex);
     void deleteActivePageRequested();
+    void sortPagesByNameRequested();
 
     // 古籍修正信号
     void rectifyAutoRequested();
+    void rectifyBwScanRequested();
     void rectifyResetRequested();
 
     // 文字识别信号
@@ -104,11 +107,12 @@ private:
     QStackedWidget* m_pages = nullptr;
     std::unordered_map<BookToolId, int> m_pageIndexByTool;
 
-    // 古籍修正控件（devworld/flattener 模型参数）
+    // 古籍修正控件（devworld/flattener 模型参数与黑白扫描转换）
     QPushButton* m_rectifyAutoBtn = nullptr;
     QComboBox* m_rectifyQualityCombo = nullptr;
     QCheckBox* m_rectifyOrientCheck = nullptr;
     QCheckBox* m_rectifySharpenCheck = nullptr;
+    QPushButton* m_rectifyBwScanBtn = nullptr;
     QPushButton* m_rectifyResetBtn = nullptr;
     QLabel* m_rectifyStatusLabel = nullptr;
     bool m_rectifyBusy = false;
@@ -152,6 +156,7 @@ private:
     QPushButton* m_movePrevBtn = nullptr;
     QPushButton* m_moveNextBtn = nullptr;
     QPushButton* m_deletePageBtn = nullptr;
+    QPushButton* m_sortByNameBtn = nullptr;
     bool m_syncingPage = false;
 };
 

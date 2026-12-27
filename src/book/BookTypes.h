@@ -115,9 +115,15 @@ inline bool bookBindingStyleIsHorizontal(BookBindingStyle style) noexcept
         || style == BookBindingStyle::Accordion;
 }
 
+struct BookBindingComposeOptions {
+    bool rightToLeft = true; // 横向装帧（卷轴/旋风/经折）：true=从右到左，false=从左到右
+    bool topToBottom = true; // 纵向装帧（蝴蝶/包背/贝叶经）：true=从上到下，false=从下到上
+};
+
 struct BookBindingConfig {
     BookBindingStyle style = BookBindingStyle::Scroll;
-    bool rightToLeft = true; // 传统古籍右开/从右至左排列
+    bool rightToLeft = true; // 横向装帧：传统古籍从右至左排列（false 表示从左至右）
+    bool topToBottom = true; // 纵向装帧：默认从上至下排列（false 表示从下至上）
     bool verticalScroll = false;
     int marginPx = 64;
     int overlapStepPx = 96; // 旋风装错位叠压步距

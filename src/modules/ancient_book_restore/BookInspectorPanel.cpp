@@ -311,6 +311,16 @@ QWidget* BookInspectorPanel::createRectifyPage()
     m_rectifySharpenCheck->setChecked(true);
     lay->addWidget(m_rectifySharpenCheck);
 
+    m_rectifyBwScanBtn = new QPushButton(QStringLiteral("黑白扫描图"), page);
+    m_rectifyBwScanBtn->setObjectName(QStringLiteral("bookRectifyBwScanBtn"));
+    m_rectifyBwScanBtn->setProperty("role", QStringLiteral("bookInspectorPrimary"));
+    m_rectifyBwScanBtn->setToolTip(QStringLiteral(
+        "一键去除纸张发黄与光照阴影，将当前页面转换为高对比黑白扫描图（支持撤销与恢复原图）"));
+    m_rectifyBwScanBtn->setFixedHeight(30);
+    m_rectifyBwScanBtn->setCursor(Qt::PointingHandCursor);
+    connect(m_rectifyBwScanBtn, &QPushButton::clicked, this, &BookInspectorPanel::rectifyBwScanRequested);
+    lay->addWidget(m_rectifyBwScanBtn);
+
     m_rectifyResetBtn = new QPushButton(QStringLiteral("恢复原始扫描图"), page);
     m_rectifyResetBtn->setObjectName(QStringLiteral("bookRectifyResetBtn"));
     m_rectifyResetBtn->setProperty("role", QStringLiteral("bookInspectorBtn"));
@@ -365,6 +375,7 @@ void BookInspectorPanel::setRectifyBusy(bool busy)
     if (m_rectifyQualityCombo) m_rectifyQualityCombo->setEnabled(!busy);
     if (m_rectifyOrientCheck) m_rectifyOrientCheck->setEnabled(!busy);
     if (m_rectifySharpenCheck) m_rectifySharpenCheck->setEnabled(!busy);
+    if (m_rectifyBwScanBtn) m_rectifyBwScanBtn->setEnabled(!busy && hasPage);
     if (m_rectifyResetBtn) {
         auto p = m_document ? m_document->activePage() : nullptr;
         const bool canReset = p && (p->rectifyState().applied || p->displayPyramid() != p->originalPyramid());
@@ -792,15 +803,15 @@ QWidget* BookInspectorPanel::createPageInfoSection()
     btnRow->addWidget(m_deletePageBtn, 1);
     lay->addLayout(btnRow);
 
-    connect(m_pageNameEdit, &QLineEdit::editingFinished, this, [this]() {
-        if (m_syncingPage || !m_document) {
-            return;
-        }
-        const int idx = m_document->activePageIndex();
-        if (idx >= 0) {
-            m_document->renamePage(idx, m_pageNameEdit->text());
-        }
-    });
+    m_sortByNameBtn = new QPushButton(QStringLiteral("按名称排序"), section);
+    m_sortByNameBtn->setObjectName(QStringLiteral("bookPageSortByNameButton"));
+    m_sortByNameBtn->setProperty("role", QStringLiteral("bookInspectorBtn"));
+    m_sortByNameBtn->setToolTip(QStringLiteral("按名称升序排序（通用名称排序）"));
+    m_sortByNameBtn->setCursor(Qt::PointingHandCursor);
+    m_sortByNameBtn->setEnabled(false);
+    lay->addWidget(m_sortByNameBtn);
+
+    connect(m_pageNameEdit, &QLineEdit::editingFinished, this, &BookInspectorPanel::commitPendingPageNameEdit);
     connect(m_movePrevBtn, &QPushButton::clicked, this, [this]() {
         if (m_document && m_document->activePageIndex() > 0) {
             emit movePageRequested(m_document->activePageIndex(), m_document->activePageIndex() - 1);
@@ -813,8 +824,23 @@ QWidget* BookInspectorPanel::createPageInfoSection()
         }
     });
     connect(m_deletePageBtn, &QPushButton::clicked, this, &BookInspectorPanel::deleteActivePageRequested);
+    connect(m_sortByNameBtn, &QPushButton::clicked, this, [this]() {
+        commitPendingPageNameEdit();
+        emit sortPagesByNameRequested();
+    });
 
     return section;
+}
+
+void BookInspectorPanel::commitPendingPageNameEdit()
+{
+    if (m_syncingPage || !m_document || !m_pageNameEdit || !m_pageNameEdit->isEnabled()) {
+        return;
+    }
+    const int idx = m_document->activePageIndex();
+    if (idx >= 0) {
+        m_document->renamePage(idx, m_pageNameEdit->text());
+    }
 }
 
 void BookInspectorPanel::syncPageInfoFromDocument()
@@ -832,6 +858,7 @@ void BookInspectorPanel::syncPageInfoFromDocument()
         m_movePrevBtn->setEnabled(false);
         m_moveNextBtn->setEnabled(false);
         m_deletePageBtn->setEnabled(false);
+        m_sortByNameBtn->setEnabled(false);
     } else {
         m_pageIndexLabel->setText(QStringLiteral("第 %1 / %2 页").arg(idx + 1).arg(count));
         m_pageNameEdit->setEnabled(true);
@@ -846,6 +873,7 @@ void BookInspectorPanel::syncPageInfoFromDocument()
         m_movePrevBtn->setEnabled(idx > 0);
         m_moveNextBtn->setEnabled(idx + 1 < count);
         m_deletePageBtn->setEnabled(true);
+        m_sortByNameBtn->setEnabled(count > 1);
     }
     m_syncingPage = false;
     setRectifyBusy(m_rectifyBusy);

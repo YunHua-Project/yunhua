@@ -71,6 +71,10 @@ public:
     bool removeActivePage();
     bool movePage(int fromIndex, int toIndex);
     bool renamePage(int index, const QString& newName);
+    bool sortPagesByName();
+
+    // 通用名称比较器（中文拼音 + 忽略英文字母大小写 + 数字自然顺序，升序）
+    static int comparePageNames(const QString& lhs, const QString& rhs);
 
     // 古籍修正、拆分、文字识别与书法鉴赏原子页面更新命令
     bool applyPageRectification(
@@ -111,6 +115,7 @@ private:
     friend class RemoveBookPageCommand;
     friend class MoveBookPageCommand;
     friend class RenameBookPageCommand;
+    friend class SortBookPagesCommand;
     friend class ApplyPageRectifyCommand;
     friend class ApplyPageRestoredImageCommand;
     friend class ReplacePageWithSplitCommand;

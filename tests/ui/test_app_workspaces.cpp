@@ -98,8 +98,10 @@ private slots:
     void exportImageDialogAndWorkspaceWorkflow();
     void layerExtractionToolInspectorAndActiveGroupUiWorkflow();
     void ancientBookStageAWorkspaceMultiPageExclusiveAndProjectWorkflow();
+    void ancientBookSortPagesByNameUiWorkflow();
     void ancientBookRectifyAndTextLayoutUiWorkflow();
     void ancientBookBindingDialogSixStylesPreviewExportAndAddPageWorkflow();
+    void ancientBookBindingDialogOrderToggleUiWorkflow();
     void ancientBookCalligraphyRecognitionStructuredPopupAndRetryWorkflow();
 };
 
@@ -2648,6 +2650,109 @@ void TestAppWorkspaces::ancientBookStageAWorkspaceMultiPageExclusiveAndProjectWo
     QCOMPARE(shell.windowTitle(), QStringLiteral("云画 - 古籍修复 - 宋刻本_另存.yhbook"));
 }
 
+void TestAppWorkspaces::ancientBookSortPagesByNameUiWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_book_sort_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+
+    auto makePageImg = [&](const QString& fileName, const QColor& bg) -> QString {
+        QImage img(120, 160, QImage::Format_RGBA8888_Premultiplied);
+        img.fill(bg);
+        const QString fp = tempDir.filePath(fileName);
+        QString err;
+        return yh::io::ImageCodecService::saveImage(img, fp, 300.0, &err) ? fp : QString();
+    };
+
+    const QString p10 = makePageImg(QStringLiteral("第10页.png"), QColor(200, 80, 70));
+    const QString p2 = makePageImg(QStringLiteral("第2页.png"), QColor(70, 180, 90));
+    const QString p1 = makePageImg(QStringLiteral("第1页.png"), QColor(70, 110, 200));
+    const QString p3 = makePageImg(QStringLiteral("第3页.png"), QColor(180, 160, 70));
+    QVERIFY(!p10.isEmpty() && !p2.isEmpty() && !p1.isEmpty() && !p3.isEmpty());
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* bookWs = shell.ancientBookWorkspace();
+    auto* doc = bookWs->document();
+    auto* strip = bookWs->pageStrip();
+    auto* inspector = bookWs->inspector();
+
+    auto* stripSortBtn = strip->findChild<QPushButton*>(QStringLiteral("bookStripSortPagesButton"));
+    auto* inspectorSortBtn = inspector->findChild<QPushButton*>(QStringLiteral("bookPageSortByNameButton"));
+    auto* menuSortAct = shell.menuBar()->findChild<QAction*>(QStringLiteral("bookSortPagesByNameMenuAction"));
+    auto* pageNameEdit = inspector->findChild<QLineEdit*>(QStringLiteral("bookPageNameEdit"));
+    auto* pageIndexLabel = inspector->findChild<QLabel*>(QStringLiteral("bookPageIndexLabel"));
+    QVERIFY(stripSortBtn && inspectorSortBtn && menuSortAct && pageNameEdit && pageIndexLabel);
+
+    // 0 页与 1 页时，所有排序入口均处于禁用状态
+    QVERIFY(!stripSortBtn->isEnabled());
+    QVERIFY(!inspectorSortBtn->isEnabled());
+    QVERIFY(!menuSortAct->isEnabled());
+
+    QString err;
+    QVERIFY2(bookWs->openImageFiles({p10}, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 1);
+    QVERIFY(!stripSortBtn->isEnabled());
+    QVERIFY(!inspectorSortBtn->isEnabled());
+    QVERIFY(!menuSortAct->isEnabled());
+
+    // 再导入其余 3 页（共 4 页，乱序：第10页, 第2页, 第1页, 第3页）
+    QVERIFY2(bookWs->openImageFiles({p2, p1, p3}, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageCount(), 4);
+    QCOMPARE(strip->visibleCardCount(), 4);
+    QVERIFY(stripSortBtn->isEnabled());
+    QVERIFY(inspectorSortBtn->isEnabled());
+    QVERIFY(menuSortAct->isEnabled());
+
+    // 选中第 1 张（第10页），直接在输入框改为「第20页」（不先按回车）并点击底部条「排序」按钮
+    doc->setActivePageIndex(0);
+    QCoreApplication::processEvents();
+    const QUuid editedPageId = doc->activePage()->id();
+    pageNameEdit->setText(QStringLiteral("第20页"));
+    stripSortBtn->click();
+    QCoreApplication::processEvents();
+
+    // 应先提交待保存的重命名，再按通用名称升序排列：第1页 < 第2页 < 第3页 < 第20页
+    QCOMPARE(doc->pageAt(0)->name(), QStringLiteral("第1页"));
+    QCOMPARE(doc->pageAt(1)->name(), QStringLiteral("第2页"));
+    QCOMPARE(doc->pageAt(2)->name(), QStringLiteral("第3页"));
+    QCOMPARE(doc->pageAt(3)->name(), QStringLiteral("第20页"));
+    QCOMPARE(doc->activePage()->id(), editedPageId);
+    QCOMPARE(doc->activePageIndex(), 3);
+    QCOMPARE(pageIndexLabel->text(), QStringLiteral("第 4 / 4 页"));
+
+    // 撤销排序，恢复为「第20页, 第2页, 第1页, 第3页」
+    doc->history()->undo();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageAt(0)->name(), QStringLiteral("第20页"));
+    QCOMPARE(doc->pageAt(1)->name(), QStringLiteral("第2页"));
+    QCOMPARE(doc->pageAt(2)->name(), QStringLiteral("第1页"));
+    QCOMPARE(doc->pageAt(3)->name(), QStringLiteral("第3页"));
+    QCOMPARE(doc->activePageIndex(), 0);
+
+    // 点击左侧属性面板「按名称排序」按钮
+    inspectorSortBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageAt(0)->name(), QStringLiteral("第1页"));
+    QCOMPARE(doc->pageAt(3)->name(), QStringLiteral("第20页"));
+    QCOMPARE(doc->activePageIndex(), 3);
+
+    // 修改当前页名称为「第0页」并通过菜单栏「按名称排序页面」触发排序
+    pageNameEdit->setText(QStringLiteral("第0页"));
+    menuSortAct->trigger();
+    QCoreApplication::processEvents();
+    QCOMPARE(doc->pageAt(0)->name(), QStringLiteral("第0页"));
+    QCOMPARE(doc->pageAt(1)->name(), QStringLiteral("第1页"));
+    QCOMPARE(doc->pageAt(2)->name(), QStringLiteral("第2页"));
+    QCOMPARE(doc->pageAt(3)->name(), QStringLiteral("第3页"));
+    QCOMPARE(doc->activePageIndex(), 0);
+}
+
 void TestAppWorkspaces::ancientBookRectifyAndTextLayoutUiWorkflow()
 {
     QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_rectify_XXXXXX"));
@@ -2738,21 +2843,30 @@ void TestAppWorkspaces::ancientBookRectifyAndTextLayoutUiWorkflow()
     auto* orientCheck = bookWs->inspector()->findChild<QCheckBox*>(QStringLiteral("bookRectifyOrientCheck"));
     auto* sharpenCheck = bookWs->inspector()->findChild<QCheckBox*>(QStringLiteral("bookRectifySharpenCheck"));
     auto* autoBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookRectifyAutoBtn"));
+    auto* bwScanBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookRectifyBwScanBtn"));
     auto* resetBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookRectifyResetBtn"));
-    QVERIFY(qualityLabel && qualityCombo && orientCheck && sharpenCheck && autoBtn && resetBtn);
+    QVERIFY(qualityLabel && qualityCombo && orientCheck && sharpenCheck && autoBtn && bwScanBtn && resetBtn);
     QCOMPARE(qualityCombo->currentData().toInt(), static_cast<int>(yh::algo::BookCorrectionQuality::Fast));
     QCOMPARE(bookWs->inspector()->rectifyOptions().quality, yh::algo::BookCorrectionQuality::Fast);
     QVERIFY(qualityLabel->styleSheet().contains(QStringLiteral("#FFFFFF"), Qt::CaseInsensitive));
     QVERIFY(!orientCheck->isChecked());
     QVERIFY(sharpenCheck->isChecked());
 
-    // 默认快速模式直接点击右侧「修正」按钮 -> 自动触发 devworld/flattener 展平
+    // 点击右侧「修正」按钮仅切换至修正属性面板，不自动执行展平修正
     auto* rectifyToolBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookRectifyToolButton"));
     QVERIFY(rectifyToolBtn != nullptr);
     rectifyToolBtn->click();
     QCoreApplication::processEvents();
 
     QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::Rectify);
+    QVERIFY(!doc->activePage()->rectifyState().applied);
+    QCOMPARE(doc->activePage()->pageSize(), QSize(620, 720));
+
+    // 在左侧属性面板手动点击「自动展平修正」后触发 devworld/flattener 展平
+    QVERIFY(autoBtn->isEnabled());
+    autoBtn->click();
+    QCoreApplication::processEvents();
+
     QVERIFY(doc->activePage()->rectifyState().applied);
     QCOMPARE(doc->activePage()->rectifyState().statusCode, QStringLiteral("flattened"));
     const QSize flattenedSz = doc->activePage()->pageSize();
@@ -2771,16 +2885,25 @@ void TestAppWorkspaces::ancientBookRectifyAndTextLayoutUiWorkflow()
     QCOMPARE(doc->activePage()->pageSize(), flattenedSz);
     QVERIFY(doc->activePage()->rectifyState().applied);
 
-    // 3. 切到第 2 页「竖排兰亭」并点击右侧「文字识别」-> 自动识别古籍竖排并生成带编号文字框
+    // 3. 切到第 2 页「竖排兰亭」并点击右侧「文字识别」-> 仅切换工具面板，不自动执行识别
     doc->setActivePageIndex(1);
     QCoreApplication::processEvents();
 
     auto* textToolBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookTextDetectToolButton"));
-    QVERIFY(textToolBtn != nullptr);
+    auto* textRunBtn = bookWs->inspector()->findChild<QPushButton*>(QStringLiteral("bookTextDetectRunBtn"));
+    QVERIFY(textToolBtn != nullptr && textRunBtn != nullptr);
     textToolBtn->click();
     QCoreApplication::processEvents();
 
     QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::TextDetect);
+    QVERIFY(doc->activePage()->textLayoutState().boxes.empty());
+    QVERIFY(doc->activePage()->textLayoutState().detectorBackend.isEmpty());
+
+    // 在左侧属性面板手动点击「自动识别文字排布」后执行古籍竖排识别并生成带编号文字框
+    QVERIFY(textRunBtn->isEnabled());
+    textRunBtn->click();
+    QCoreApplication::processEvents();
+
     const auto& layout = doc->activePage()->textLayoutState();
     QCOMPARE(layout.detectedDirection, yh::book::TextReadingDirection::VerticalRtl);
     QVERIFY2(layout.boxes.size() >= 4,
@@ -2804,6 +2927,48 @@ void TestAppWorkspaces::ancientBookRectifyAndTextLayoutUiWorkflow()
     doc->history()->undo();
     QCoreApplication::processEvents();
     QCOMPARE(doc->activePage()->textLayoutState().boxes.size(), boxCountBefore);
+
+    // 4. 在修正面板点击「黑白扫描图」按钮 -> 将泛黄宣纸页转换为黑白扫描图，并验证撤销与恢复原始扫描图
+    rectifyToolBtn->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(bookWs->activeTool(), yh::mod::BookToolId::Rectify);
+    QVERIFY(bwScanBtn->isEnabled());
+    QVERIFY(!resetBtn->isEnabled());
+
+    bwScanBtn->click();
+    QCoreApplication::processEvents();
+    QVERIFY(resetBtn->isEnabled());
+    {
+        std::uint8_t px[4] = {};
+        doc->activePage()->displayDeviceForRead()->readRect(QRect(6, 6, 1, 1), px, 4);
+        QCOMPARE(px[0], px[1]);
+        QCOMPARE(px[1], px[2]);
+        QVERIFY2(px[0] >= 245, qPrintable(QStringLiteral("Expected whitened paper, got %1").arg(px[0])));
+    }
+
+    // 撤销恢复为泛黄彩页 (234, 222, 196)，重做再变黑白扫描图，点击「恢复原始扫描图」还原原图
+    doc->history()->undo();
+    QCoreApplication::processEvents();
+    {
+        std::uint8_t px[4] = {};
+        doc->activePage()->displayDeviceForRead()->readRect(QRect(6, 6, 1, 1), px, 4);
+        QCOMPARE(px[0], static_cast<std::uint8_t>(234));
+        QCOMPARE(px[1], static_cast<std::uint8_t>(222));
+        QCOMPARE(px[2], static_cast<std::uint8_t>(196));
+    }
+
+    doc->history()->redo();
+    QCoreApplication::processEvents();
+    QVERIFY(resetBtn->isEnabled());
+    resetBtn->click();
+    QCoreApplication::processEvents();
+    {
+        std::uint8_t px[4] = {};
+        doc->activePage()->displayDeviceForRead()->readRect(QRect(6, 6, 1, 1), px, 4);
+        QCOMPARE(px[0], static_cast<std::uint8_t>(234));
+        QCOMPARE(px[1], static_cast<std::uint8_t>(222));
+        QCOMPARE(px[2], static_cast<std::uint8_t>(196));
+    }
 }
 
 void TestAppWorkspaces::ancientBookBindingDialogSixStylesPreviewExportAndAddPageWorkflow()
@@ -2921,6 +3086,222 @@ void TestAppWorkspaces::ancientBookBindingDialogSixStylesPreviewExportAndAddPage
     QVERIFY(doc->pageAt(3)->isBoundOutput());
     QCOMPARE(doc->bindingConfig().style, yh::book::BookBindingStyle::PalmLeaf);
     QCOMPARE(bookWs->collectBindablePageInputs().size(), static_cast<std::size_t>(3));
+}
+
+void TestAppWorkspaces::ancientBookBindingDialogOrderToggleUiWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_binding_order_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+
+    auto makePageImg = [&](const QString& fileName, const QColor& bg) -> QString {
+        QImage img(320, 440, QImage::Format_RGBA8888_Premultiplied);
+        img.fill(bg);
+        const QString fp = tempDir.filePath(fileName);
+        QString err;
+        return yh::io::ImageCodecService::saveImage(img, fp, 300.0, &err) ? fp : QString();
+    };
+
+    // 3 张强色差样页：第 1 页偏红，第 2 页偏绿，第 3 页偏蓝
+    const QString p1 = makePageImg(QStringLiteral("第1页.png"), QColor(210, 75, 65));
+    const QString p2 = makePageImg(QStringLiteral("第2页.png"), QColor(70, 175, 95));
+    const QString p3 = makePageImg(QStringLiteral("第3页.png"), QColor(65, 110, 205));
+    QVERIFY(!p1.isEmpty() && !p2.isEmpty() && !p3.isEmpty());
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::AncientBookRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* bookWs = shell.ancientBookWorkspace();
+    auto* doc = bookWs->document();
+    QString err;
+    QVERIFY2(bookWs->openImageFiles({p1, p2, p3}, &err), qPrintable(err));
+    QCOMPARE(doc->pageCount(), 3);
+
+    // 第一次打开装帧对话框：验证右上角排序按钮在选择页、横向预览（卷轴装）、纵向预览（贝叶经）的切换与实时渲染
+    bool pass1Ok = false;
+    QString failReason;
+    QTimer::singleShot(30, this, [&]() {
+        yh::mod::BookBindingDialog* dlg = nullptr;
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (auto* cand = qobject_cast<yh::mod::BookBindingDialog*>(w)) {
+                dlg = cand;
+                break;
+            }
+        }
+        if (!dlg) {
+            failReason = QStringLiteral("BookBindingDialog did not open (pass 1)");
+            return;
+        }
+        auto* orderBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingOrderToggleBtn"));
+        if (!orderBtn || !orderBtn->isVisible()) {
+            failReason = QStringLiteral("Missing or hidden bookBindingOrderToggleBtn on picker page");
+            dlg->reject();
+            return;
+        }
+        if (orderBtn->text() != QStringLiteral("排序：从右到左 / 从上到下")) {
+            failReason = QStringLiteral("Unexpected initial picker order text: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+
+        // 1. 进入卷轴装（横向）-> 默认从右到左（左蓝右红）
+        auto* scrollCard = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingCard_0"));
+        scrollCard->click();
+        if (!dlg->waitForComposeFinished(15000) || !dlg->hasResult()) {
+            failReason = QStringLiteral("Scroll RTL compose failed");
+            dlg->reject();
+            return;
+        }
+        if (orderBtn->text() != QStringLiteral("排序：从右到左")) {
+            failReason = QStringLiteral("Unexpected Scroll RTL button text: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+        {
+            const QImage& img = dlg->result().image;
+            const QColor cLeft = img.pixelColor(static_cast<int>(img.width() * 0.25), img.height() / 2);
+            const QColor cRight = img.pixelColor(static_cast<int>(img.width() * 0.75), img.height() / 2);
+            if (!(cLeft.blue() > cLeft.red() + 40 && cRight.red() > cRight.blue() + 40)) {
+                failReason = QStringLiteral("Scroll RTL pixels unexpected");
+                dlg->reject();
+                return;
+            }
+        }
+
+        // 2. 点击右上角排序按钮 -> 切换为从左到右（左红右蓝）并自动重新生成预览
+        orderBtn->click();
+        if (!dlg->waitForComposeFinished(15000) || !dlg->hasResult()) {
+            failReason = QStringLiteral("Scroll LTR compose failed");
+            dlg->reject();
+            return;
+        }
+        if (orderBtn->text() != QStringLiteral("排序：从左到右")) {
+            failReason = QStringLiteral("Unexpected Scroll LTR button text: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+        {
+            const QImage& img = dlg->result().image;
+            const QColor cLeft = img.pixelColor(static_cast<int>(img.width() * 0.25), img.height() / 2);
+            const QColor cRight = img.pixelColor(static_cast<int>(img.width() * 0.75), img.height() / 2);
+            if (!(cLeft.red() > cLeft.blue() + 40 && cRight.blue() > cRight.red() + 40)) {
+                failReason = QStringLiteral("Scroll LTR pixels unexpected");
+                dlg->reject();
+                return;
+            }
+        }
+
+        // 3. 返回选择页 -> 按钮文案保持混合状态「排序：从左到右 / 从上到下」
+        auto* backBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingBackBtn"));
+        backBtn->click();
+        QCoreApplication::processEvents();
+        if (orderBtn->text() != QStringLiteral("排序：从左到右 / 从上到下")) {
+            failReason = QStringLiteral("Unexpected picker mixed order text: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+
+        // 4. 进入贝叶经（纵向）-> 默认从上到下（上红下蓝）
+        auto* palmCard = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingCard_5"));
+        palmCard->click();
+        if (!dlg->waitForComposeFinished(15000) || !dlg->hasResult()) {
+            failReason = QStringLiteral("PalmLeaf TTB compose failed");
+            dlg->reject();
+            return;
+        }
+        if (orderBtn->text() != QStringLiteral("排序：从上到下")) {
+            failReason = QStringLiteral("Unexpected PalmLeaf TTB button text: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+        {
+            const QImage& img = dlg->result().image;
+            const QColor cTop = img.pixelColor(img.width() / 2, static_cast<int>(img.height() * 0.22));
+            const QColor cBot = img.pixelColor(img.width() / 2, static_cast<int>(img.height() * 0.78));
+            if (!(cTop.red() > cTop.blue() + 40 && cBot.blue() > cBot.red() + 40)) {
+                failReason = QStringLiteral("PalmLeaf TTB pixels unexpected");
+                dlg->reject();
+                return;
+            }
+        }
+
+        // 5. 点击右上角排序按钮 -> 切换为从下到上（上蓝下红）
+        orderBtn->click();
+        if (!dlg->waitForComposeFinished(15000) || !dlg->hasResult()) {
+            failReason = QStringLiteral("PalmLeaf BTT compose failed");
+            dlg->reject();
+            return;
+        }
+        if (orderBtn->text() != QStringLiteral("排序：从下到上")) {
+            failReason = QStringLiteral("Unexpected PalmLeaf BTT button text: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+        {
+            const QImage& img = dlg->result().image;
+            const QColor cTop = img.pixelColor(img.width() / 2, static_cast<int>(img.height() * 0.22));
+            const QColor cBot = img.pixelColor(img.width() / 2, static_cast<int>(img.height() * 0.78));
+            if (!(cTop.blue() > cTop.red() + 40 && cBot.red() > cBot.blue() + 40)) {
+                failReason = QStringLiteral("PalmLeaf BTT pixels unexpected");
+                dlg->reject();
+                return;
+            }
+        }
+
+        pass1Ok = true;
+        dlg->reject();
+    });
+
+    auto* bindBtn = bookWs->findChild<QPushButton*>(QStringLiteral("bookBindingToolButton"));
+    QVERIFY(bindBtn != nullptr);
+    bindBtn->click();
+    QCoreApplication::processEvents();
+    QVERIFY2(pass1Ok, qPrintable(failReason));
+
+    // 校验排序方向已同步回 BookDocument::bindingConfig()
+    QCOMPARE(doc->bindingConfig().rightToLeft, false);
+    QCOMPARE(doc->bindingConfig().topToBottom, false);
+
+    // 第二次打开装帧对话框：验证记忆上次方向，且在选择页点击右上角按钮即可一键翻转回默认方向
+    bool pass2Ok = false;
+    failReason.clear();
+    QTimer::singleShot(30, this, [&]() {
+        yh::mod::BookBindingDialog* dlg = nullptr;
+        for (QWidget* w : QApplication::topLevelWidgets()) {
+            if (auto* cand = qobject_cast<yh::mod::BookBindingDialog*>(w)) {
+                dlg = cand;
+                break;
+            }
+        }
+        if (!dlg) {
+            failReason = QStringLiteral("BookBindingDialog did not open (pass 2)");
+            return;
+        }
+        auto* orderBtn = dlg->findChild<QPushButton*>(QStringLiteral("bookBindingOrderToggleBtn"));
+        if (!orderBtn || orderBtn->text() != QStringLiteral("排序：从左到右 / 从下到上")) {
+            failReason = QStringLiteral("Expected persisted order text, got: %1")
+                             .arg(orderBtn ? orderBtn->text() : QStringLiteral("<null>"));
+            dlg->reject();
+            return;
+        }
+        orderBtn->click();
+        QCoreApplication::processEvents();
+        if (orderBtn->text() != QStringLiteral("排序：从右到左 / 从上到下")) {
+            failReason = QStringLiteral("Picker toggle failed, got: %1").arg(orderBtn->text());
+            dlg->reject();
+            return;
+        }
+        pass2Ok = true;
+        dlg->reject();
+    });
+
+    bindBtn->click();
+    QCoreApplication::processEvents();
+    QVERIFY2(pass2Ok, qPrintable(failReason));
+    QCOMPARE(doc->bindingConfig().rightToLeft, true);
+    QCOMPARE(doc->bindingConfig().topToBottom, true);
 }
 
 void TestAppWorkspaces::ancientBookCalligraphyRecognitionStructuredPopupAndRetryWorkflow()

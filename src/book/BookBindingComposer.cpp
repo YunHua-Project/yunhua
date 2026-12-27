@@ -2526,7 +2526,8 @@ BookBindingComposeResult BookBindingComposer::compose(
     const std::vector<BookBindingPageInput>& pages,
     const BookBindingProgressFn& progressFn,
     const std::atomic<bool>* cancelFlag,
-    const std::shared_ptr<const BindingGlyphStamps>& stamps)
+    const std::shared_ptr<const BindingGlyphStamps>& stamps,
+    const BookBindingComposeOptions& options)
 {
     BookBindingComposeResult res;
     res.style = style;
@@ -2541,19 +2542,32 @@ BookBindingComposeResult BookBindingComposer::compose(
         activeStamps = prepareGlyphStamps();
     }
 
+    // 仅调整参与装帧的书页图片顺序；装帧形制本身的书衣、题签、包背页号等视觉元素顺序保持不变
+    const bool reversePages = bookBindingStyleIsHorizontal(style)
+        ? !options.rightToLeft
+        : !options.topToBottom;
+    std::vector<BookBindingPageInput> reversedPages;
+    const std::vector<BookBindingPageInput>& orderedPages = [&]() -> const std::vector<BookBindingPageInput>& {
+        if (!reversePages || pages.size() <= 1U) {
+            return pages;
+        }
+        reversedPages.assign(pages.rbegin(), pages.rend());
+        return reversedPages;
+    }();
+
     switch (style) {
     case BookBindingStyle::Scroll:
-        return composeScroll(pages, progressFn, cancelFlag, activeStamps.get());
+        return composeScroll(orderedPages, progressFn, cancelFlag, activeStamps.get());
     case BookBindingStyle::Whirlwind:
-        return composeWhirlwind(pages, progressFn, cancelFlag);
+        return composeWhirlwind(orderedPages, progressFn, cancelFlag);
     case BookBindingStyle::Accordion:
-        return composeAccordion(pages, progressFn, cancelFlag, activeStamps.get());
+        return composeAccordion(orderedPages, progressFn, cancelFlag, activeStamps.get());
     case BookBindingStyle::Butterfly:
-        return composeButterfly(pages, progressFn, cancelFlag);
+        return composeButterfly(orderedPages, progressFn, cancelFlag);
     case BookBindingStyle::WrappedBack:
-        return composeWrappedBack(pages, progressFn, cancelFlag, activeStamps.get());
+        return composeWrappedBack(orderedPages, progressFn, cancelFlag, activeStamps.get());
     case BookBindingStyle::PalmLeaf:
-        return composePalmLeaf(pages, progressFn, cancelFlag);
+        return composePalmLeaf(orderedPages, progressFn, cancelFlag);
     }
     res.errorMessage = QStringLiteral("不支持的装帧形制。");
     return res;

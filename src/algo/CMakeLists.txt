@@ -16,6 +16,8 @@ add_library(yunhua_algo STATIC
     book/BookFlattenerRuntime.cpp
     book/BookOnnxRuntime.h
     book/BookOnnxRuntime.cpp
+    book/BookScanEnhanceOps.h
+    book/BookScanEnhanceOps.cpp
     book/BookTextLayoutOps.h
     book/BookTextLayoutOps.cpp
     BrushOps.h

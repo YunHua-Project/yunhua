@@ -1,9 +1,25 @@
 #include "book/BookDocument.h"
 
+#include <QCollator>
+#include <QLocale>
+
 #include <algorithm>
+#include <iterator>
 #include <utility>
 
 namespace yh::book {
+
+namespace {
+
+QCollator makePageNameCollator()
+{
+    QCollator collator(QLocale(QLocale::Chinese, QLocale::China));
+    collator.setNumericMode(true);
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+    return collator;
+}
+
+} // namespace
 
 class AddBookPagesCommand final : public IBookCommand {
 public:
@@ -193,6 +209,57 @@ private:
     int m_index = -1;
     QString m_oldName;
     QString m_newName;
+};
+
+class SortBookPagesCommand final : public IBookCommand {
+public:
+    SortBookPagesCommand(
+        BookDocument* doc,
+        std::vector<std::shared_ptr<BookPage>> beforeOrder,
+        std::vector<std::shared_ptr<BookPage>> afterOrder)
+        : m_doc(doc)
+        , m_before(std::move(beforeOrder))
+        , m_after(std::move(afterOrder))
+    {
+    }
+
+    QString text() const override { return QStringLiteral("按名称排序页面"); }
+
+    void redo() override
+    {
+        applyOrder(m_after);
+    }
+
+    void undo() override
+    {
+        applyOrder(m_before);
+    }
+
+private:
+    void applyOrder(const std::vector<std::shared_ptr<BookPage>>& targetOrder)
+    {
+        const std::shared_ptr<BookPage> prevActivePage = m_doc->activePage();
+        m_doc->m_pages = targetOrder;
+        if (m_doc->m_pages.empty()) {
+            m_doc->m_activePageIndex = -1;
+        } else if (prevActivePage) {
+            const auto it = std::find(m_doc->m_pages.begin(), m_doc->m_pages.end(), prevActivePage);
+            if (it != m_doc->m_pages.end()) {
+                m_doc->m_activePageIndex = static_cast<int>(std::distance(m_doc->m_pages.begin(), it));
+            } else {
+                m_doc->m_activePageIndex = std::clamp(
+                    m_doc->m_activePageIndex, 0, static_cast<int>(m_doc->m_pages.size()) - 1);
+            }
+        } else {
+            m_doc->m_activePageIndex = std::clamp(
+                m_doc->m_activePageIndex, 0, static_cast<int>(m_doc->m_pages.size()) - 1);
+        }
+        m_doc->notifyPagesMutated(false);
+    }
+
+    BookDocument* m_doc;
+    std::vector<std::shared_ptr<BookPage>> m_before;
+    std::vector<std::shared_ptr<BookPage>> m_after;
 };
 
 class ApplyPageRectifyCommand final : public IBookCommand {
@@ -548,6 +615,37 @@ bool BookDocument::renamePage(int index, const QString& newName)
         return false;
     }
     m_history.push(std::make_unique<RenameBookPageCommand>(this, index, trimmed));
+    return true;
+}
+
+int BookDocument::comparePageNames(const QString& lhs, const QString& rhs)
+{
+    const QCollator collator = makePageNameCollator();
+    return collator.compare(lhs, rhs);
+}
+
+bool BookDocument::sortPagesByName()
+{
+    if (m_pages.size() <= 1U) {
+        return false;
+    }
+
+    const QCollator collator = makePageNameCollator();
+    std::vector<std::shared_ptr<BookPage>> sorted = m_pages;
+    std::stable_sort(
+        sorted.begin(),
+        sorted.end(),
+        [&collator](const std::shared_ptr<BookPage>& a, const std::shared_ptr<BookPage>& b) {
+            const QString nameA = a ? a->name() : QString();
+            const QString nameB = b ? b->name() : QString();
+            return collator.compare(nameA, nameB) < 0;
+        });
+
+    if (sorted == m_pages) {
+        return false;
+    }
+
+    m_history.push(std::make_unique<SortBookPagesCommand>(this, m_pages, std::move(sorted)));
     return true;
 }
 

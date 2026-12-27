@@ -54,7 +54,8 @@ public:
         const std::vector<BookBindingPageInput>& pages,
         const BookBindingProgressFn& progressFn = {},
         const std::atomic<bool>* cancelFlag = nullptr,
-        const std::shared_ptr<const BindingGlyphStamps>& stamps = nullptr);
+        const std::shared_ptr<const BindingGlyphStamps>& stamps = nullptr,
+        const BookBindingComposeOptions& options = {});
 };
 
 } // namespace yh::book

@@ -1,5 +1,6 @@
 #include "ai/OnlineApiCalligraphyProvider.h"
 #include "algo/book/BookCorrectionPipeline.h"
+#include "algo/book/BookScanEnhanceOps.h"
 #include "algo/book/BookTextLayoutOps.h"
 #include "book/BookBindingComposer.h"
 #include "book/BookDocument.h"
@@ -93,8 +94,10 @@ class TestBookDocument : public QObject {
 
 private slots:
     void pageCrudReorderRenameAndUndoRedo();
+    void sortPagesByNameNaturalOrderAndUndoRedo();
     void yhbookSaveIncrementalSaveAsAndReload();
     void flattenerCorrectionPipelineAndGuards();
+    void blackWhiteScanRemovesYellowingShadowAndPreservesInk();
     void textLayoutDetectionVerticalRtlAndHorizontalLtr();
     void allSixBindingStylesCompositionAndGeometry();
     void calligraphyStructuredJsonParsingAndInference();
@@ -217,6 +220,96 @@ void TestBookDocument::pageCrudReorderRenameAndUndoRedo()
     }
 }
 
+void TestBookDocument::sortPagesByNameNaturalOrderAndUndoRedo()
+{
+    yh::book::BookDocument doc;
+    // 空文档与单页文档均无需排序且不产生历史记录
+    QVERIFY(!doc.sortPagesByName());
+    QCOMPARE(doc.history()->count(), static_cast<std::size_t>(0));
+
+    auto onlyPage = makeSolidPage(QStringLiteral("第1页"), 64, 64, 180, 180, 180);
+    doc.addPages({onlyPage});
+    doc.markSaved();
+    QVERIFY(!doc.sortPagesByName());
+    QVERIFY(!doc.isModified());
+
+    // 1. 通用名称自然排序：数字自然递增 + 多段编号 + 前导零 + 英文忽略大小写 + 中文拼音升序
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("第2页"), QStringLiteral("第10页")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("卷1_第2叶"), QStringLiteral("卷1_第10叶")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("卷1_第10叶"), QStringLiteral("卷2_第1叶")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("IMG_002"), QStringLiteral("IMG_10")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("a1"), QStringLiteral("A2")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("A2"), QStringLiteral("a10")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("封面"), QStringLiteral("目录")) < 0);
+    QVERIFY(yh::book::BookDocument::comparePageNames(QStringLiteral("目录"), QStringLiteral("正文")) < 0);
+
+    // 2. 端到端排序：保留当前选中页、保持同名页面相对稳定性、支持撤销/重做与幂等检测
+    doc.clearAllPages();
+    auto p10 = makeSolidPage(QStringLiteral("第10页"), 64, 64, 10, 10, 10);
+    auto p2a = makeSolidPage(QStringLiteral("第2页"), 64, 64, 20, 20, 20);
+    auto p1 = makeSolidPage(QStringLiteral("第1页"), 64, 64, 30, 30, 30);
+    auto p2b = makeSolidPage(QStringLiteral("第2页"), 80, 80, 40, 40, 40);
+    auto p100 = makeSolidPage(QStringLiteral("第100页"), 64, 64, 50, 50, 50);
+    auto pA10 = makeSolidPage(QStringLiteral("page10"), 64, 64, 60, 60, 60);
+    auto pA2 = makeSolidPage(QStringLiteral("Page2"), 64, 64, 70, 70, 70);
+    auto pA1 = makeSolidPage(QStringLiteral("page1"), 64, 64, 80, 80, 80);
+
+    doc.addPages({p10, p2a, p1, p2b, p100, pA10, pA2, pA1});
+    doc.setActivePageById(p10->id());
+    QCOMPARE(doc.activePageIndex(), 0);
+    doc.markSaved();
+
+    const std::size_t histBefore = doc.history()->count();
+    QVERIFY(doc.sortPagesByName());
+    QCOMPARE(doc.history()->count(), histBefore + 1U);
+    QVERIFY(doc.isModified());
+
+    // 验证排序结果：ASCII 字母段（page1 < Page2 < page10）与中文数字段（第1页 < 第2页(a) < 第2页(b) < 第10页 < 第100页）
+    const QStringList expectedNames = {
+        QStringLiteral("page1"),
+        QStringLiteral("Page2"),
+        QStringLiteral("page10"),
+        QStringLiteral("第1页"),
+        QStringLiteral("第2页"),
+        QStringLiteral("第2页"),
+        QStringLiteral("第10页"),
+        QStringLiteral("第100页"),
+    };
+    QCOMPARE(doc.pageCount(), expectedNames.size());
+    for (int i = 0; i < expectedNames.size(); ++i) {
+        QCOMPARE(doc.pageAt(i)->name(), expectedNames[i]);
+    }
+    // 同名页面保持原有相对顺序（stable_sort）
+    QCOMPARE(doc.pageAt(4)->id(), p2a->id());
+    QCOMPARE(doc.pageAt(5)->id(), p2b->id());
+    // 当前选中页仍跟随 p10
+    QCOMPARE(doc.activePage()->id(), p10->id());
+    QCOMPARE(doc.activePageIndex(), 6);
+
+    // 已经有序时再次排序返回 false，不污染历史栈
+    QVERIFY(!doc.sortPagesByName());
+    QCOMPARE(doc.history()->count(), histBefore + 1U);
+
+    // 撤销恢复原顺序与原选中页位置
+    doc.history()->undo();
+    QVERIFY(!doc.isModified());
+    QCOMPARE(doc.pageAt(0)->id(), p10->id());
+    QCOMPARE(doc.pageAt(1)->id(), p2a->id());
+    QCOMPARE(doc.pageAt(2)->id(), p1->id());
+    QCOMPARE(doc.pageAt(7)->id(), pA1->id());
+    QCOMPARE(doc.activePage()->id(), p10->id());
+    QCOMPARE(doc.activePageIndex(), 0);
+
+    // 重做重新应用排序结果
+    doc.history()->redo();
+    QVERIFY(doc.isModified());
+    QCOMPARE(doc.pageAt(0)->id(), pA1->id());
+    QCOMPARE(doc.pageAt(6)->id(), p10->id());
+    QCOMPARE(doc.pageAt(7)->id(), p100->id());
+    QCOMPARE(doc.activePage()->id(), p10->id());
+    QCOMPARE(doc.activePageIndex(), 6);
+}
+
 void TestBookDocument::yhbookSaveIncrementalSaveAsAndReload()
 {
     QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_book_io_XXXXXX"));
@@ -270,7 +363,8 @@ void TestBookDocument::yhbookSaveIncrementalSaveAsAndReload()
 
     yh::book::BookBindingConfig bindCfg;
     bindCfg.style = yh::book::BookBindingStyle::Whirlwind;
-    bindCfg.rightToLeft = true;
+    bindCfg.rightToLeft = false;
+    bindCfg.topToBottom = false;
     bindCfg.overlapStepPx = 112;
     doc.setBindingConfig(bindCfg);
 
@@ -290,6 +384,8 @@ void TestBookDocument::yhbookSaveIncrementalSaveAsAndReload()
     QCOMPARE(loaded.activePageIndex(), 1);
     QVERIFY(!loaded.isModified());
     QCOMPARE(loaded.bindingConfig().style, yh::book::BookBindingStyle::Whirlwind);
+    QCOMPARE(loaded.bindingConfig().rightToLeft, false);
+    QCOMPARE(loaded.bindingConfig().topToBottom, false);
     QCOMPARE(loaded.bindingConfig().overlapStepPx, 112);
 
     auto lp1 = loaded.pageAt(0);
@@ -455,6 +551,106 @@ void TestBookDocument::flattenerCorrectionPipelineAndGuards()
         const yh::algo::BookCorrectionResult res = yh::algo::runAutoBookCorrection(*dev, blank.size(), opts);
         QCOMPARE(res.status, yh::algo::BookCorrectionStatus::ModelUnavailable);
         QVERIFY(!res.hasOutput);
+    }
+}
+
+void TestBookDocument::blackWhiteScanRemovesYellowingShadowAndPreservesInk()
+{
+    // 1. 构造强光照渐变 + 发黄宣纸 + 左右两侧黑墨笔画 + 粗黑版心栏框的古籍测试页
+    {
+        constexpr int w = 480;
+        constexpr int h = 600;
+        QImage page(w, h, QImage::Format_RGBA8888_Premultiplied);
+        for (int y = 0; y < h; ++y) {
+            auto* row = page.scanLine(y);
+            for (int x = 0; x < w; ++x) {
+                const double t = static_cast<double>(x) / static_cast<double>(w - 1);
+                // 左亮黄 (238,224,186) -> 右暗影褐 (138,124,96)
+                const int r = static_cast<int>(std::lround(238.0 * (1.0 - t) + 138.0 * t));
+                const int g = static_cast<int>(std::lround(224.0 * (1.0 - t) + 124.0 * t));
+                const int b = static_cast<int>(std::lround(186.0 * (1.0 - t) + 96.0 * t));
+                row[x * 4 + 0] = static_cast<std::uint8_t>(r);
+                row[x * 4 + 1] = static_cast<std::uint8_t>(g);
+                row[x * 4 + 2] = static_cast<std::uint8_t>(b);
+                row[x * 4 + 3] = 255;
+            }
+        }
+        {
+            QPainter p(&page);
+            p.setPen(Qt::NoPen);
+            // 左侧亮区墨迹条、右侧暗影区墨迹条、以及顶部较粗的版心黑口块
+            p.fillRect(QRect(90, 140, 14, 240), QColor(32, 28, 24));
+            p.fillRect(QRect(370, 140, 14, 240), QColor(24, 21, 18));
+            p.fillRect(QRect(190, 20, 100, 48), QColor(26, 22, 18));
+        }
+
+        auto dev = imageToDevice(page);
+        int progressCalls = 0;
+        const auto res = yh::algo::runBookBlackWhiteScan(
+            *dev,
+            page.size(),
+            yh::algo::BookBwScanOptions{},
+            [&progressCalls](const QString&, double) { ++progressCalls; });
+
+        QVERIFY2(res.ok && res.outputDevice != nullptr, qPrintable(res.errorMessage));
+        QCOMPARE(res.outputSize, page.size());
+        QVERIFY(progressCalls >= 3);
+
+        auto readPx = [&](int x, int y) {
+            std::uint8_t px[4] = {};
+            res.outputDevice->readRect(QRect(x, y, 1, 1), px, 4);
+            return QColor(px[0], px[1], px[2], px[3]);
+        };
+
+        // 亮区与重阴影区的发黄纸面均被均匀漂白为纯白黑白图（R==G==B>=245）
+        const QColor leftPaper = readPx(40, 300);
+        const QColor rightPaper = readPx(440, 300);
+        QCOMPARE(leftPaper.red(), leftPaper.green());
+        QCOMPARE(leftPaper.green(), leftPaper.blue());
+        QVERIFY2(leftPaper.red() >= 245, qPrintable(QStringLiteral("leftPaper=%1").arg(leftPaper.red())));
+        QCOMPARE(rightPaper.red(), rightPaper.green());
+        QCOMPARE(rightPaper.green(), rightPaper.blue());
+        QVERIFY2(rightPaper.red() >= 245, qPrintable(QStringLiteral("rightPaper=%1").arg(rightPaper.red())));
+
+        // 左右两侧墨迹保持清晰乌黑（R==G==B<=30）
+        const QColor leftInk = readPx(97, 260);
+        const QColor rightInk = readPx(377, 260);
+        QCOMPARE(leftInk.red(), leftInk.green());
+        QCOMPARE(leftInk.green(), leftInk.blue());
+        QVERIFY2(leftInk.red() <= 30, qPrintable(QStringLiteral("leftInk=%1").arg(leftInk.red())));
+        QCOMPARE(rightInk.red(), rightInk.green());
+        QCOMPARE(rightInk.green(), rightInk.blue());
+        QVERIFY2(rightInk.red() <= 30, qPrintable(QStringLiteral("rightInk=%1").arg(rightInk.red())));
+
+        // 粗黑版心黑口块不会被背景归一化误漂白镂空
+        const QColor thickBlock = readPx(240, 44);
+        QCOMPARE(thickBlock.red(), thickBlock.green());
+        QVERIFY2(thickBlock.red() <= 45, qPrintable(QStringLiteral("thickBlock=%1").arg(thickBlock.red())));
+    }
+
+    // 2. 纯空白黄纸页 -> 输出洁净纯白，不产生伪噪点
+    {
+        QImage blank(240, 240, QImage::Format_RGBA8888_Premultiplied);
+        blank.fill(QColor(224, 208, 176));
+        auto dev = imageToDevice(blank);
+        const auto res = yh::algo::runBookBlackWhiteScan(*dev, blank.size());
+        QVERIFY(res.ok && res.outputDevice != nullptr);
+        std::uint8_t px[4] = {};
+        res.outputDevice->readRect(QRect(120, 120, 1, 1), px, 4);
+        QCOMPARE(px[0], px[1]);
+        QCOMPARE(px[1], px[2]);
+        QVERIFY(px[0] >= 245);
+    }
+
+    // 3. 支持取消标志立即中止
+    {
+        QImage blank(160, 160, QImage::Format_RGBA8888_Premultiplied);
+        blank.fill(QColor(220, 205, 180));
+        auto dev = imageToDevice(blank);
+        std::atomic<bool> cancel{true};
+        const auto res = yh::algo::runBookBlackWhiteScan(*dev, blank.size(), {}, {}, &cancel);
+        QVERIFY(!res.ok);
+        QVERIFY(res.cancelled);
     }
 }
 
@@ -648,6 +844,105 @@ void TestBookDocument::allSixBindingStylesCompositionAndGeometry()
             QVERIFY2(maxLuma - minLuma >= 6,
                      qPrintable(QStringLiteral("Desk walnut texture variance too flat: min=%1 max=%2")
                                     .arg(minLuma).arg(maxLuma)));
+        }
+    }
+
+    // 3. 验证全部 6 种装帧形制的双向顺序（横向：从右到左 vs 从左到右；纵向：从上到下 vs 从下到上）
+    // 样本页色标：p1=偏红(210,75,65)、p2=偏绿(70,175,95)、p3=偏蓝(65,110,205)
+    {
+        const yh::book::BookBindingStyle horizStyles[3] = {
+            yh::book::BookBindingStyle::Scroll,
+            yh::book::BookBindingStyle::Whirlwind,
+            yh::book::BookBindingStyle::Accordion,
+        };
+        for (yh::book::BookBindingStyle st : horizStyles) {
+            yh::book::BookBindingComposeOptions rtlOpts;
+            rtlOpts.rightToLeft = true;
+            const auto rtlRes = yh::book::BookBindingComposer::compose(st, inputs, {}, nullptr, stamps, rtlOpts);
+            QVERIFY2(rtlRes.ok && !rtlRes.image.isNull(), qPrintable(rtlRes.errorMessage));
+
+            yh::book::BookBindingComposeOptions ltrOpts;
+            ltrOpts.rightToLeft = false;
+            const auto ltrRes = yh::book::BookBindingComposer::compose(st, inputs, {}, nullptr, stamps, ltrOpts);
+            QVERIFY2(ltrRes.ok && !ltrRes.image.isNull(), qPrintable(ltrRes.errorMessage));
+
+            const int lx = static_cast<int>(rtlRes.size.width() * 0.25);
+            const int rx = static_cast<int>(rtlRes.size.width() * 0.75);
+            const int cy = rtlRes.size.height() / 2;
+
+            // 从右到左：左端偏蓝(p3)，右端偏红(p1)
+            const QColor rtlLeft = rtlRes.image.pixelColor(lx, cy);
+            const QColor rtlRight = rtlRes.image.pixelColor(rx, cy);
+            QVERIFY2(rtlLeft.blue() > rtlLeft.red() + 40,
+                     qPrintable(QStringLiteral("Style %1 RTL left RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(st)).arg(rtlLeft.red()).arg(rtlLeft.green()).arg(rtlLeft.blue())));
+            QVERIFY2(rtlRight.red() > rtlRight.blue() + 40,
+                     qPrintable(QStringLiteral("Style %1 RTL right RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(st)).arg(rtlRight.red()).arg(rtlRight.green()).arg(rtlRight.blue())));
+
+            // 从左到右：左端偏红(p1)，右端偏蓝(p3)
+            const QColor ltrLeft = ltrRes.image.pixelColor(lx, cy);
+            const QColor ltrRight = ltrRes.image.pixelColor(rx, cy);
+            QVERIFY2(ltrLeft.red() > ltrLeft.blue() + 40,
+                     qPrintable(QStringLiteral("Style %1 LTR left RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(st)).arg(ltrLeft.red()).arg(ltrLeft.green()).arg(ltrLeft.blue())));
+            QVERIFY2(ltrRight.blue() > ltrRight.red() + 40,
+                     qPrintable(QStringLiteral("Style %1 LTR right RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(st)).arg(ltrRight.red()).arg(ltrRight.green()).arg(ltrRight.blue())));
+        }
+
+        struct VertSampleSpec {
+            yh::book::BookBindingStyle style;
+            double sampleXFrac;
+            double topYFrac;
+            double botYFrac;
+        };
+        const VertSampleSpec vertSpecs[3] = {
+            {yh::book::BookBindingStyle::Butterfly, 0.68, 0.25, 0.75},
+            {yh::book::BookBindingStyle::WrappedBack, 0.55, 0.18, 0.82},
+            {yh::book::BookBindingStyle::PalmLeaf, 0.50, 0.22, 0.78},
+        };
+        for (const auto& spec : vertSpecs) {
+            yh::book::BookBindingComposeOptions ttbOpts;
+            ttbOpts.topToBottom = true;
+            const auto ttbRes = yh::book::BookBindingComposer::compose(spec.style, inputs, {}, nullptr, stamps, ttbOpts);
+            QVERIFY2(ttbRes.ok && !ttbRes.image.isNull(), qPrintable(ttbRes.errorMessage));
+
+            yh::book::BookBindingComposeOptions bttOpts;
+            bttOpts.topToBottom = false;
+            const auto bttRes = yh::book::BookBindingComposer::compose(spec.style, inputs, {}, nullptr, stamps, bttOpts);
+            QVERIFY2(bttRes.ok && !bttRes.image.isNull(), qPrintable(bttRes.errorMessage));
+
+            const int sx = static_cast<int>(ttbRes.size.width() * spec.sampleXFrac);
+            const int ty = static_cast<int>(ttbRes.size.height() * spec.topYFrac);
+            const int by = static_cast<int>(ttbRes.size.height() * spec.botYFrac);
+
+            // 从上到下：上方偏红(p1)，下方偏蓝(p3)
+            const QColor ttbTop = ttbRes.image.pixelColor(sx, ty);
+            const QColor ttbBot = ttbRes.image.pixelColor(sx, by);
+            QVERIFY2(ttbTop.red() > ttbTop.blue() + 40,
+                     qPrintable(QStringLiteral("Style %1 TTB top RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(spec.style)).arg(ttbTop.red()).arg(ttbTop.green()).arg(ttbTop.blue())));
+            QVERIFY2(ttbBot.blue() > ttbBot.red() + 40,
+                     qPrintable(QStringLiteral("Style %1 TTB bot RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(spec.style)).arg(ttbBot.red()).arg(ttbBot.green()).arg(ttbBot.blue())));
+
+            // 从下到上：上方偏蓝(p3)，下方偏红(p1)
+            const QColor bttTop = bttRes.image.pixelColor(sx, ty);
+            const QColor bttBot = bttRes.image.pixelColor(sx, by);
+            QVERIFY2(bttTop.blue() > bttTop.red() + 40,
+                     qPrintable(QStringLiteral("Style %1 BTT top RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(spec.style)).arg(bttTop.red()).arg(bttTop.green()).arg(bttTop.blue())));
+            QVERIFY2(bttBot.red() > bttBot.blue() + 40,
+                     qPrintable(QStringLiteral("Style %1 BTT bot RGB=(%2,%3,%4)")
+                                    .arg(static_cast<int>(spec.style)).arg(bttBot.red()).arg(bttBot.green()).arg(bttBot.blue())));
+
+            // 包背装书脊（含「包背1 / 包背2 / 包背3」页签）显示顺序保持原样不变，仅书页图像顺序反转
+            if (spec.style == yh::book::BookBindingStyle::WrappedBack) {
+                QCOMPARE(ttbRes.size, bttRes.size);
+                const QRect spineRegion(68, 0, 68, ttbRes.size.height());
+                QCOMPARE(ttbRes.image.copy(spineRegion), bttRes.image.copy(spineRegion));
+            }
         }
     }
 }
