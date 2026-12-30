@@ -35,6 +35,7 @@
 #include "modules/ancient_book_restore/BookPageStripWidget.h"
 #include "modules/ancient_book_restore/BookSceneAdapter.h"
 #include "modules/home/HomeWorkspace.h"
+#include "modules/painting_restore/OriginalPaintingSceneAdapter.h"
 #include "modules/painting_restore/PaintingRestoreWorkspace.h"
 
 #include <QBuffer>
@@ -62,6 +63,7 @@
 #include <QScrollArea>
 #include <QSlider>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStackedWidget>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -79,6 +81,8 @@ private slots:
     void homeWorkspaceLayoutAndTexts();
     void workspaceNavigationMaximizesAndRestoresHomeSize();
     void paintingRestoreUiAndInteractions();
+    void paintingDualCanvasOriginalReadOnlyAndSyncedNavUiWorkflow();
+    void paintingMultiReferenceCanvasesUiWorkflow();
     void openImageUpdatesDocumentProjectionAndHud();
     void cropToolAndCanvasSizeDialogUiWorkflow();
     void mouseWheelMatchesPhotoshopScrollAndZoom();
@@ -215,6 +219,410 @@ void TestAppWorkspaces::paintingRestoreUiAndInteractions()
     QTest::mouseClick(newGroupBtn, Qt::LeftButton);
     QCOMPARE(painting->document()->groups().size(), static_cast<std::size_t>(3));
     QCOMPARE(painting->groupLayerStrip()->visibleGroupRowCount(), 3);
+}
+
+void TestAppWorkspaces::paintingDualCanvasOriginalReadOnlyAndSyncedNavUiWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_dual_canvas_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+    const QString imgPath = tempDir.filePath(QStringLiteral("原画对照.png"));
+    const QString projPath = tempDir.filePath(QStringLiteral("原画对照工程.yhproj"));
+
+    QImage srcImg(640, 480, QImage::Format_RGBA8888);
+    srcImg.fill(QColor(210, 160, 100));
+    QVERIFY(srcImg.save(imgPath, "PNG"));
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* painting = shell.paintingWorkspace();
+    auto* doc = painting->document();
+    auto* splitter = painting->findChild<QSplitter*>(QStringLiteral("paintingCanvasSplitter"));
+    auto* leftVp = painting->originalCanvasViewport();
+    auto* rightVp = painting->canvasViewport();
+    auto* origAdapter = painting->originalSceneAdapter();
+    QVERIFY(splitter && leftVp && rightVp && origAdapter);
+
+    // 1. 校验左右双画布布局：左原图只读（隐藏 HUD、禁拖放），右画布完整可编辑（保留 HUD）
+    QCOMPARE(splitter->count(), 2);
+    QCOMPARE(splitter->widget(0), leftVp);
+    QCOMPARE(splitter->widget(1), rightVp);
+    QVERIFY(leftVp->isVisible() && rightVp->isVisible());
+    QVERIFY(leftVp->geometry().left() < rightVp->geometry().left());
+    QVERIFY(leftVp->isReadOnly());
+    QVERIFY(!leftVp->acceptDrops());
+    QVERIFY(!leftVp->hudWidget()->isVisible());
+    QVERIFY(!rightVp->isReadOnly());
+    QVERIFY(rightVp->acceptDrops());
+    QVERIFY(rightVp->hudWidget()->isVisible());
+
+    auto* leftBadge = leftVp->findChild<QLabel*>(QStringLiteral("canvasCornerBadge"));
+    auto* rightBadge = rightVp->findChild<QLabel*>(QStringLiteral("canvasCornerBadge"));
+    QVERIFY(leftBadge && rightBadge);
+    QCOMPARE(leftBadge->text(), QStringLiteral("原图"));
+    QCOMPARE(rightBadge->text(), QStringLiteral("修复画布"));
+
+    // 2. 打开图片 -> 左侧永久显示原图，右侧编辑修改像素/选区/裁剪均不影响左侧原图
+    QString err;
+    QVERIFY2(painting->openImageFile(imgPath, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QVERIFY(origAdapter->hasVisibleContent());
+    QCOMPARE(origAdapter->canvasSize(), QSize(640, 480));
+
+    auto sampleOriginalPixel = [&]() {
+        const auto frame = origAdapter->compositeViewportRegion(1.0, QRect(20, 20, 4, 4));
+        QColor c;
+        if (!frame.isEmpty()) {
+            c = QColor(frame.pixels[0], frame.pixels[1], frame.pixels[2], frame.pixels[3]);
+        }
+        return c;
+    };
+    const QColor origCol0 = sampleOriginalPixel();
+    QCOMPARE(origCol0.red(), 210);
+    QCOMPARE(origCol0.green(), 160);
+    QCOMPARE(origCol0.blue(), 100);
+
+    // 在右侧画布修改底图像素为亮蓝色，验证右侧已变色但左侧原图纹丝不动
+    auto baseLayer = std::static_pointer_cast<yh::doc::RasterLayer>(doc->activeLayer());
+    QVERIFY(baseLayer != nullptr);
+    std::vector<std::uint8_t> bluePatch(64U * 64U * 4U);
+    for (int i = 0; i < 64 * 64; ++i) {
+        bluePatch[static_cast<std::size_t>(i) * 4U + 0U] = 40;
+        bluePatch[static_cast<std::size_t>(i) * 4U + 1U] = 90;
+        bluePatch[static_cast<std::size_t>(i) * 4U + 2U] = 220;
+        bluePatch[static_cast<std::size_t>(i) * 4U + 3U] = 255;
+    }
+    baseLayer->paintDeviceForWrite()->writeRect(QRect(0, 0, 64, 64), bluePatch.data(), 64 * 4);
+    baseLayer->updatePyramidDirtyRect(doc->canvasSize(), QRect(0, 0, 64, 64));
+    doc->notifyPixelsModified(QRect(0, 0, 64, 64));
+    QCoreApplication::processEvents();
+
+    std::uint8_t rightPx[4] = {};
+    baseLayer->paintDeviceForRead()->readRect(QRect(20, 20, 1, 1), rightPx, 4);
+    QCOMPARE(rightPx[0], static_cast<std::uint8_t>(40));
+    QCOMPARE(rightPx[2], static_cast<std::uint8_t>(220));
+
+    const QColor origColAfterEdit = sampleOriginalPixel();
+    QCOMPARE(origColAfterEdit.red(), 210);
+    QCOMPARE(origColAfterEdit.green(), 160);
+    QCOMPARE(origColAfterEdit.blue(), 100);
+
+    // 3. 在左侧只读画布上尝试使用套索点击/拖拽 -> 不可操作（选区仍为空）
+    painting->toolManager()->setActiveTool(yh::editor::ToolId::Lasso);
+    auto* leftSurface = leftVp->surface();
+    auto* rightSurface = rightVp->surface();
+    auto* leftVt = leftVp->viewportTransform();
+    auto* rightVt = rightVp->viewportTransform();
+    QVERIFY(leftSurface && rightSurface && leftVt && rightVt);
+
+    QTest::mousePress(leftSurface, Qt::LeftButton, Qt::NoModifier, QPoint(40, 40));
+    QTest::mouseMove(leftSurface, QPoint(120, 40));
+    QTest::mouseMove(leftSurface, QPoint(120, 120));
+    QTest::mouseRelease(leftSurface, Qt::LeftButton, Qt::NoModifier, QPoint(120, 120));
+    QCoreApplication::processEvents();
+    QVERIFY(doc->selection()->isEmpty());
+
+    // 4. 双向同步滚动与缩放验证（右→左 与 左→右）
+    rightVp->resetToActualPixels();
+    QCoreApplication::processEvents();
+    QVERIFY(qAbs(leftVt->zoom() - rightVt->zoom()) < 1e-6);
+    QVERIFY(qAbs(leftVt->panOffset().x() - rightVt->panOffset().x()) < 1e-6);
+    QVERIFY(qAbs(leftVt->panOffset().y() - rightVt->panOffset().y()) < 1e-6);
+
+    const QPointF rightCenter(rightSurface->width() * 0.5, rightSurface->height() * 0.5);
+    const QPointF leftCenter(leftSurface->width() * 0.5, leftSurface->height() * 0.5);
+
+    // 右侧普通滚轮上下滚动 -> 左侧同步上下滚动
+    {
+        QWheelEvent ev(rightCenter, rightSurface->mapToGlobal(rightCenter.toPoint()), QPoint(), QPoint(0, -120),
+                       Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(rightSurface, &ev);
+        QVERIFY(rightVt->panOffset().y() < -50.0);
+        QVERIFY(qAbs(leftVt->panOffset().y() - rightVt->panOffset().y()) < 1e-6);
+        QVERIFY(qAbs(leftVt->zoom() - rightVt->zoom()) < 1e-6);
+    }
+
+    // 右侧 Ctrl+滚轮水平滚动 -> 左侧同步水平滚动
+    {
+        QWheelEvent ev(rightCenter, rightSurface->mapToGlobal(rightCenter.toPoint()), QPoint(), QPoint(0, 120),
+                       Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(rightSurface, &ev);
+        QVERIFY(rightVt->panOffset().x() > 50.0);
+        QVERIFY(qAbs(leftVt->panOffset().x() - rightVt->panOffset().x()) < 1e-6);
+    }
+
+    // 右侧 Alt+滚轮缩放 -> 左侧同步缩放
+    {
+        const double zoomBefore = rightVt->zoom();
+        QWheelEvent ev(rightCenter, rightSurface->mapToGlobal(rightCenter.toPoint()), QPoint(), QPoint(0, 240),
+                       Qt::NoButton, Qt::AltModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(rightSurface, &ev);
+        QVERIFY(rightVt->zoom() > zoomBefore * 1.15);
+        QVERIFY(qAbs(leftVt->zoom() - rightVt->zoom()) < 1e-6);
+        QVERIFY(qAbs(leftVt->panOffset().x() - rightVt->panOffset().x()) < 1e-6);
+        QVERIFY(qAbs(leftVt->panOffset().y() - rightVt->panOffset().y()) < 1e-6);
+    }
+
+    // 左侧 Alt+滚轮缩放 + 滚轮滚动 -> 右侧同步缩放滚动且右侧 HUD 百分比即时更新
+    {
+        const double zoomBefore = leftVt->zoom();
+        QWheelEvent zoomEv(leftCenter, leftSurface->mapToGlobal(leftCenter.toPoint()), QPoint(), QPoint(0, 120),
+                           Qt::NoButton, Qt::AltModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(leftSurface, &zoomEv);
+        QVERIFY(leftVt->zoom() > zoomBefore * 1.05);
+        QVERIFY(qAbs(rightVt->zoom() - leftVt->zoom()) < 1e-6);
+        QCOMPARE(rightVp->hudWidget()->zoomPercent(), rightVt->zoomPercent());
+
+        const double panYBefore = leftVt->panOffset().y();
+        QWheelEvent scrollEv(leftCenter, leftSurface->mapToGlobal(leftCenter.toPoint()), QPoint(), QPoint(0, 120),
+                             Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(leftSurface, &scrollEv);
+        QVERIFY(leftVt->panOffset().y() > panYBefore + 50.0);
+        QVERIFY(qAbs(rightVt->panOffset().y() - leftVt->panOffset().y()) < 1e-6);
+    }
+
+    // 5. 保存为 .yhproj 并重新打开 -> 右侧保持修改后的蓝色，左侧仍还原最初未修改的暖色原图
+    QVERIFY2(painting->saveProjectToFile(projPath, yh::io::SaveMode::FullCompact, &err), qPrintable(err));
+    QVERIFY2(painting->openProjectFile(projPath, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+
+    const QColor origColAfterReload = sampleOriginalPixel();
+    QCOMPARE(origColAfterReload.red(), 210);
+    QCOMPARE(origColAfterReload.green(), 160);
+    QCOMPARE(origColAfterReload.blue(), 100);
+
+    auto reloadedBase = std::static_pointer_cast<yh::doc::RasterLayer>(doc->activeLayer());
+    QVERIFY(reloadedBase != nullptr);
+    reloadedBase->paintDeviceForRead()->readRect(QRect(20, 20, 1, 1), rightPx, 4);
+    QCOMPARE(rightPx[0], static_cast<std::uint8_t>(40));
+    QCOMPARE(rightPx[2], static_cast<std::uint8_t>(220));
+}
+
+void TestAppWorkspaces::paintingMultiReferenceCanvasesUiWorkflow()
+{
+    QTemporaryDir tempDir(QDir::currentPath() + QStringLiteral("/yh_ui_multi_ref_XXXXXX"));
+    QVERIFY(tempDir.isValid());
+    const QString primaryPath = tempDir.filePath(QStringLiteral("主修复画.png"));
+    const QString ref1Path = tempDir.filePath(QStringLiteral("参考古画A.png"));
+    const QString ref2Path = tempDir.filePath(QStringLiteral("参考细节B.png"));
+    const QString projPath = tempDir.filePath(QStringLiteral("多参考工程.yhproj"));
+
+    {
+        QImage primaryImg(640, 480, QImage::Format_RGBA8888);
+        primaryImg.fill(QColor(210, 160, 100));
+        QVERIFY(primaryImg.save(primaryPath, "PNG"));
+
+        QImage ref1Img(640, 480, QImage::Format_RGBA8888);
+        ref1Img.fill(QColor(50, 180, 90));
+        QVERIFY(ref1Img.save(ref1Path, "PNG"));
+
+        QImage ref2Img(320, 240, QImage::Format_RGBA8888);
+        ref2Img.fill(QColor(190, 60, 80));
+        QVERIFY(ref2Img.save(ref2Path, "PNG"));
+    }
+
+    yh::app::AppShellWindow shell;
+    shell.navigateTo(yh::core::WorkspaceId::PaintingRestore);
+    shell.showNormal();
+    shell.resize(1400, 900);
+    shell.show();
+    QVERIFY(QTest::qWaitForWindowExposed(&shell));
+    QCoreApplication::processEvents();
+
+    auto* painting = shell.paintingWorkspace();
+    auto* doc = painting->document();
+    auto* splitter = painting->findChild<QSplitter*>(QStringLiteral("paintingCanvasSplitter"));
+    auto* primaryOrigVp = painting->originalCanvasViewport();
+    auto* rightVp = painting->canvasViewport();
+    auto* origAdapter = painting->originalSceneAdapter();
+    QVERIFY(splitter && primaryOrigVp && rightVp && origAdapter);
+
+    // 校验右侧工具栏和文件菜单中的「打开图片」入口存在，初始尚无正在编辑的项目
+    QVERIFY(painting->findChild<QPushButton*>(QStringLiteral("openImageButton")) != nullptr);
+    QVERIFY(shell.menuBar()->findChild<QAction*>(QStringLiteral("openImageMenuAction")) != nullptr);
+    QVERIFY(!painting->hasActiveEditingProject());
+    QCOMPARE(painting->referenceCanvasCount(), 0);
+    QCOMPARE(splitter->count(), 2);
+    QVERIFY(!primaryOrigVp->isClosable());
+    auto* primaryCloseBtn = primaryOrigVp->findChild<QPushButton*>(QStringLiteral("canvasCloseButton"));
+    QVERIFY(primaryCloseBtn != nullptr && !primaryCloseBtn->isVisible());
+
+    // 1. 首次通过 openImageOrReferenceFile 打开主图 -> 作为正在编辑的项目加载
+    QString err;
+    QVERIFY2(painting->openImageOrReferenceFile(primaryPath, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QVERIFY(painting->hasActiveEditingProject());
+    QCOMPARE(painting->referenceCanvasCount(), 0);
+    QCOMPARE(splitter->count(), 2);
+    QCOMPARE(doc->canvasSize(), QSize(640, 480));
+
+    // 对主修复项目进行编辑（修改底图像素 + 新增图层），验证后续打开图片不会清空或替换当前项目
+    auto baseLayer = std::static_pointer_cast<yh::doc::RasterLayer>(doc->activeLayer());
+    QVERIFY(baseLayer != nullptr);
+    std::vector<std::uint8_t> bluePatch(64U * 64U * 4U);
+    for (int i = 0; i < 64 * 64; ++i) {
+        bluePatch[static_cast<std::size_t>(i) * 4U + 0U] = 40;
+        bluePatch[static_cast<std::size_t>(i) * 4U + 1U] = 90;
+        bluePatch[static_cast<std::size_t>(i) * 4U + 2U] = 220;
+        bluePatch[static_cast<std::size_t>(i) * 4U + 3U] = 255;
+    }
+    baseLayer->paintDeviceForWrite()->writeRect(QRect(0, 0, 64, 64), bluePatch.data(), 64 * 4);
+    baseLayer->updatePyramidDirtyRect(doc->canvasSize(), QRect(0, 0, 64, 64));
+    doc->notifyPixelsModified(QRect(0, 0, 64, 64));
+    doc->addRasterLayerToActiveGroup();
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(2));
+
+    // 2. 在已有编辑项目状态下再次打开新图片 -> 追加只读「原图」参考画布，绝不覆盖正在编辑的文档
+    QVERIFY2(painting->openImageOrReferenceFile(ref1Path, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+
+    QCOMPARE(painting->referenceCanvasCount(), 1);
+    QCOMPARE(splitter->count(), 3);
+    auto* refVp1 = painting->referenceCanvasViewportAt(0);
+    auto* refAdapter1 = painting->referenceSceneAdapterAt(0);
+    QVERIFY(refVp1 && refAdapter1);
+    QCOMPARE(splitter->widget(0), primaryOrigVp);
+    QCOMPARE(splitter->widget(1), refVp1);
+    QCOMPARE(splitter->widget(2), rightVp);
+
+    // 校验当前编辑项目完全保留（尺寸、图层数、已修改像素与主原图均未被替换）
+    QCOMPARE(doc->canvasSize(), QSize(640, 480));
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(2));
+    std::uint8_t editedPx[4] = {};
+    baseLayer->paintDeviceForRead()->readRect(QRect(20, 20, 1, 1), editedPx, 4);
+    QCOMPARE(editedPx[0], static_cast<std::uint8_t>(40));
+    QCOMPARE(editedPx[2], static_cast<std::uint8_t>(220));
+    const auto primaryFrame = origAdapter->compositeViewportRegion(1.0, QRect(20, 20, 4, 4));
+    QVERIFY(!primaryFrame.isEmpty());
+    QCOMPARE(primaryFrame.pixels[0], static_cast<std::uint8_t>(210));
+    QCOMPARE(primaryFrame.pixels[1], static_cast<std::uint8_t>(160));
+    QCOMPARE(primaryFrame.pixels[2], static_cast<std::uint8_t>(100));
+
+    // 校验新增参考原图画布为可见、只读、可关闭、禁用拖放、隐藏 HUD 且正确渲染新图
+    QVERIFY(refVp1->isVisible());
+    QVERIFY(refVp1->isReadOnly());
+    QVERIFY(refVp1->isClosable());
+    QVERIFY(!refVp1->acceptDrops());
+    QVERIFY(!refVp1->hudWidget()->isVisible());
+    auto* refBadge1 = refVp1->findChild<QLabel*>(QStringLiteral("canvasCornerBadge"));
+    auto* refCloseBtn1 = refVp1->findChild<QPushButton*>(QStringLiteral("canvasCloseButton"));
+    QVERIFY(refBadge1 && refCloseBtn1);
+    QCOMPARE(refBadge1->text(), QStringLiteral("原图 · 参考古画A"));
+    QVERIFY(refCloseBtn1->isVisible());
+    QCOMPARE(refAdapter1->canvasSize(), QSize(640, 480));
+    const auto ref1Frame = refAdapter1->compositeViewportRegion(1.0, QRect(20, 20, 4, 4));
+    QVERIFY(!ref1Frame.isEmpty());
+    QCOMPARE(ref1Frame.pixels[0], static_cast<std::uint8_t>(50));
+    QCOMPARE(ref1Frame.pixels[1], static_cast<std::uint8_t>(180));
+    QCOMPARE(ref1Frame.pixels[2], static_cast<std::uint8_t>(90));
+
+    // 3. 继续打开第三张不同分辨率图片（320x240）-> 再次追加第二个只读参考原图画布（共 4 个画布）
+    QVERIFY2(painting->openImageOrReferenceFile(ref2Path, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+
+    QCOMPARE(painting->referenceCanvasCount(), 2);
+    QCOMPARE(splitter->count(), 4);
+    auto* refVp2 = painting->referenceCanvasViewportAt(1);
+    auto* refAdapter2 = painting->referenceSceneAdapterAt(1);
+    QVERIFY(refVp2 && refAdapter2);
+    QCOMPARE(splitter->widget(0), primaryOrigVp);
+    QCOMPARE(splitter->widget(1), refVp1);
+    QCOMPARE(splitter->widget(2), refVp2);
+    QCOMPARE(splitter->widget(3), rightVp);
+    QVERIFY(refVp2->isVisible());
+    QCOMPARE(refAdapter2->canvasSize(), QSize(320, 240));
+    const auto ref2Frame = refAdapter2->compositeViewportRegion(1.0, QRect(20, 20, 4, 4));
+    QVERIFY(!ref2Frame.isEmpty());
+    QCOMPARE(ref2Frame.pixels[0], static_cast<std::uint8_t>(190));
+    QCOMPARE(ref2Frame.pixels[1], static_cast<std::uint8_t>(60));
+    QCOMPARE(ref2Frame.pixels[2], static_cast<std::uint8_t>(80));
+
+    // 4. 在新增只读参考画布上使用套索拖拽 -> 不可编辑（不影响当前文档选区）
+    painting->toolManager()->setActiveTool(yh::editor::ToolId::Lasso);
+    auto* ref1Surface = refVp1->surface();
+    auto* ref2Surface = refVp2->surface();
+    auto* rightSurface = rightVp->surface();
+    QVERIFY(ref1Surface && ref2Surface && rightSurface);
+    QTest::mousePress(ref1Surface, Qt::LeftButton, Qt::NoModifier, QPoint(30, 30));
+    QTest::mouseMove(ref1Surface, QPoint(90, 90));
+    QTest::mouseRelease(ref1Surface, Qt::LeftButton, Qt::NoModifier, QPoint(90, 90));
+    QTest::mousePress(ref2Surface, Qt::LeftButton, Qt::NoModifier, QPoint(30, 30));
+    QTest::mouseRelease(ref2Surface, Qt::LeftButton, Qt::NoModifier, QPoint(80, 80));
+    QCoreApplication::processEvents();
+    QVERIFY(doc->selection()->isEmpty());
+
+    // 5. 多画布双向同步滚动与缩放验证（含等分辨率 1:1 同步与不同分辨率 2x 面积比例同步）
+    rightVp->resetToActualPixels();
+    QCoreApplication::processEvents();
+    auto* primaryVt = primaryOrigVp->viewportTransform();
+    auto* ref1Vt = refVp1->viewportTransform();
+    auto* ref2Vt = refVp2->viewportTransform();
+    auto* rightVt = rightVp->viewportTransform();
+    QVERIFY(qAbs(primaryVt->zoom() - rightVt->zoom()) < 1e-6);
+    QVERIFY(qAbs(ref1Vt->zoom() - rightVt->zoom()) < 1e-6);
+    QVERIFY(qAbs(ref2Vt->zoom() - rightVt->zoom() * 2.0) < 1e-5);
+
+    const QPointF rightCenter(rightSurface->width() * 0.5, rightSurface->height() * 0.5);
+    const QPointF ref1Center(ref1Surface->width() * 0.5, ref1Surface->height() * 0.5);
+
+    // 右侧滚轮滚动 -> 主原图与全部追加参考原图同步滚动
+    {
+        QWheelEvent scrollEv(rightCenter, rightSurface->mapToGlobal(rightCenter.toPoint()), QPoint(), QPoint(0, -120),
+                             Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(rightSurface, &scrollEv);
+        QVERIFY(rightVt->panOffset().y() < -50.0);
+        QVERIFY(qAbs(primaryVt->panOffset().y() - rightVt->panOffset().y()) < 1e-6);
+        QVERIFY(qAbs(ref1Vt->panOffset().y() - rightVt->panOffset().y()) < 1e-6);
+        QVERIFY(qAbs(ref2Vt->panOffset().y() - rightVt->panOffset().y()) < 1e-5);
+    }
+
+    // 在追加参考原图上 Alt+滚轮缩放 -> 反向同步修复画布（含 HUD 百分比）、主原图与其它参考原图
+    {
+        const double zoomBefore = rightVt->zoom();
+        QWheelEvent zoomEv(ref1Center, ref1Surface->mapToGlobal(ref1Center.toPoint()), QPoint(), QPoint(0, 240),
+                           Qt::NoButton, Qt::AltModifier, Qt::NoScrollPhase, false);
+        QCoreApplication::sendEvent(ref1Surface, &zoomEv);
+        QVERIFY(ref1Vt->zoom() > zoomBefore * 1.15);
+        QVERIFY(qAbs(rightVt->zoom() - ref1Vt->zoom()) < 1e-6);
+        QVERIFY(qAbs(primaryVt->zoom() - ref1Vt->zoom()) < 1e-6);
+        QVERIFY(qAbs(ref2Vt->zoom() - ref1Vt->zoom() * 2.0) < 1e-4);
+        QCOMPARE(rightVp->hudWidget()->zoomPercent(), rightVt->zoomPercent());
+    }
+
+    // 6. 拖动/调整画布分隔条尺寸 -> 各个画布可自由放大或缩小
+    const int availW = splitter->width();
+    QVERIFY2(availW >= 600, qPrintable(QStringLiteral("Unexpected splitter width: %1").arg(availW)));
+    splitter->setSizes({availW / 8, availW * 3 / 8, availW / 8, availW * 3 / 8});
+    QCoreApplication::processEvents();
+    QVERIFY(refVp1->width() > primaryOrigVp->width() + 50);
+    QVERIFY(rightVp->width() > refVp2->width() + 50);
+
+    // 7. 点击第一张参考原图右上角关闭按钮 × -> 仅关闭该参考画布，保留其余参考画布与编辑项目
+    refCloseBtn1->click();
+    QCoreApplication::processEvents();
+    QCOMPARE(painting->referenceCanvasCount(), 1);
+    QCOMPARE(splitter->count(), 3);
+    QCOMPARE(splitter->widget(0), primaryOrigVp);
+    QCOMPARE(splitter->widget(1), refVp2);
+    QCOMPARE(splitter->widget(2), rightVp);
+    QCOMPARE(doc->activeGroup()->children().size(), static_cast<std::size_t>(2));
+
+    // 8. 保存并重新打开 .yhproj -> 清空旧参考画布，恢复已编辑项目；此后再次打开图片仍追加参考画布而非覆盖项目
+    QVERIFY2(painting->saveProjectToFile(projPath, yh::io::SaveMode::FullCompact, &err), qPrintable(err));
+    QVERIFY2(painting->openProjectFile(projPath, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(painting->referenceCanvasCount(), 0);
+    QCOMPARE(splitter->count(), 2);
+    QVERIFY(painting->hasActiveEditingProject());
+
+    QVERIFY2(painting->openImageOrReferenceFile(ref1Path, &err), qPrintable(err));
+    QCoreApplication::processEvents();
+    QCOMPARE(painting->referenceCanvasCount(), 1);
+    QCOMPARE(splitter->count(), 3);
+    QCOMPARE(doc->filePath(), projPath);
 }
 
 void TestAppWorkspaces::openImageUpdatesDocumentProjectionAndHud()

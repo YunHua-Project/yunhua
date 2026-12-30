@@ -2124,6 +2124,43 @@ void TestDocumentModel::projectV2FullStateCowDedupIncrementalAndLargePerf()
         ->paintDeviceForRead()->readRect(QRect(8, 8, 1, 1), patchedCheck, 4);
     QCOMPARE(patchedCheck[0], static_cast<std::uint8_t>(255));
 
+    // 6b. 校验不可变原图快照在底图被编辑与 .yhproj 保存/重新加载后仍完好保留
+    QVERIFY(afterInc.hasOriginalImage());
+    QCOMPARE(afterInc.originalImageSize(), QSize(w, h));
+    {
+        std::uint8_t origBefore[4] = {};
+        afterInc.originalPyramid()->baseDeviceForRead()->readRect(QRect(8, 8, 1, 1), origBefore, 4);
+        // 直接破坏性涂改所有可见栅格层，再保存并重载工程 -> originalPyramid 像素必须保持原图不变
+        for (const auto& g : afterInc.groups()) {
+            for (const auto& c : g->children()) {
+                if (c && c->type() == yh::doc::LayerType::Raster) {
+                    auto r = std::static_pointer_cast<yh::doc::RasterLayer>(c);
+                    std::uint8_t bluePatch[16 * 16 * 4];
+                    for (int i = 0; i < 16 * 16; ++i) {
+                        bluePatch[i * 4 + 0] = 20;
+                        bluePatch[i * 4 + 1] = 40;
+                        bluePatch[i * 4 + 2] = 230;
+                        bluePatch[i * 4 + 3] = 255;
+                    }
+                    r->paintDeviceForWrite()->writeRect(QRect(0, 0, 16, 16), bluePatch, 16 * 4);
+                }
+            }
+        }
+        const QString origCheckPath = tempDir.filePath(QStringLiteral("orig_preserved.yhproj"));
+        QVERIFY2(yh::io::ProjectSerializer::saveProject(
+                     afterInc, origCheckPath, &err, yh::io::SaveMode::FullCompact),
+                 qPrintable(err));
+        yh::doc::Document reloadedOrig;
+        QVERIFY2(yh::io::ProjectSerializer::loadProject(reloadedOrig, origCheckPath, &err), qPrintable(err));
+        QVERIFY(reloadedOrig.hasOriginalImage());
+        std::uint8_t origAfter[4] = {};
+        reloadedOrig.originalPyramid()->baseDeviceForRead()->readRect(QRect(8, 8, 1, 1), origAfter, 4);
+        QCOMPARE(origAfter[0], origBefore[0]);
+        QCOMPARE(origAfter[1], origBefore[1]);
+        QCOMPARE(origAfter[2], origBefore[2]);
+        QCOMPARE(origAfter[3], origBefore[3]);
+    }
+
     // 7. CRC32 损坏拦截与非法文件头拦截测试
     QVERIFY(QFile::copy(saveAsPath, corruptPath));
     {

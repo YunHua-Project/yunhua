@@ -28,6 +28,7 @@
 class QButtonGroup;
 class QMenuBar;
 class QPushButton;
+class QSplitter;
 
 namespace yh::ai {
 class OnlineApiRestorationProvider;
@@ -54,6 +55,9 @@ class ToolManager;
 
 namespace yh::mod {
 
+class OriginalPaintingSceneAdapter;
+class ReferenceImageSceneAdapter;
+
 // 独立「书画修复」工作区模块：组合共享引擎/UI组件并装配书画修复专属菜单与工具流
 class PaintingRestoreWorkspace : public QWidget {
     Q_OBJECT
@@ -64,7 +68,15 @@ public:
 
     void populateMenuBar(QMenuBar* menuBar);
     bool isDocumentModified() const;
+    bool hasActiveEditingProject() const;
     bool openImageFile(const QString& filePath, QString* errorOut = nullptr);
+    bool openImageOrReferenceFile(const QString& filePath, QString* errorOut = nullptr);
+    bool openReferenceImageFile(const QString& filePath, QString* errorOut = nullptr);
+    void removeReferenceCanvasAt(int index);
+    void clearReferenceCanvases();
+    int referenceCanvasCount() const noexcept { return static_cast<int>(m_referenceCanvases.size()); }
+    editor::CanvasViewport* referenceCanvasViewportAt(int index) const;
+    ReferenceImageSceneAdapter* referenceSceneAdapterAt(int index) const;
     bool placeImageAsLayer(const QString& filePath, QString* errorOut = nullptr);
     bool openProjectFile(const QString& filePath, QString* errorOut = nullptr);
     bool saveProjectToFile(
@@ -83,6 +95,8 @@ public:
     editor::ToolManager* toolManager() const noexcept { return m_toolManager; }
     editor::ColorService* colorService() const noexcept { return m_colorService; }
     editor::CanvasViewport* canvasViewport() const noexcept { return m_canvasViewport; }
+    editor::CanvasViewport* originalCanvasViewport() const noexcept { return m_originalCanvasViewport; }
+    OriginalPaintingSceneAdapter* originalSceneAdapter() const noexcept { return m_originalSceneAdapter; }
     editor::PropertyInspectorPanel* propertyInspector() const noexcept { return m_inspector; }
     editor::GroupLayerStripWidget* groupLayerStrip() const noexcept { return m_groupStrip; }
     editor::ColorRangeDialog* activeColorRangeDialog() const noexcept;
@@ -107,6 +121,9 @@ private:
     QWidget* createRightToolPanel();
     void applyStyleSheet();
     void syncToolButtons(editor::ToolId activeId);
+    void syncCanvasView(editor::CanvasViewport* source, editor::CanvasViewport* target);
+    void syncAllCanvasViewsFrom(editor::CanvasViewport* source);
+    void redistributeCanvasSplitterSizes();
     QString defaultDialogDirectory() const;
     QString defaultDocumentBaseName() const;
 
@@ -278,8 +295,19 @@ private:
     int m_autoColorStrength = 100;
     bool m_autoColorPreviewEnabled = true;
 
+    struct ReferenceCanvasEntry {
+        ReferenceImageSceneAdapter* adapter = nullptr;
+        editor::CanvasViewport* viewport = nullptr;
+    };
+
     editor::PropertyInspectorPanel* m_inspector = nullptr;
+    QSplitter* m_canvasSplitter = nullptr;
+    OriginalPaintingSceneAdapter* m_originalSceneAdapter = nullptr;
+    editor::CanvasViewport* m_originalCanvasViewport = nullptr;
+    std::vector<ReferenceCanvasEntry> m_referenceCanvases;
+    int m_referenceCanvasSeq = 0;
     editor::CanvasViewport* m_canvasViewport = nullptr;
+    bool m_syncingCanvasViews = false;
     editor::HsvColorWheelWidget* m_colorWheel = nullptr;
     editor::GroupLayerStripWidget* m_groupStrip = nullptr;
     QPointer<editor::ColorRangeDialog> m_colorRangeDialog;

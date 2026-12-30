@@ -4441,6 +4441,10 @@ void Document::loadFromPaintDevice(
     auto baseLayer = std::make_shared<RasterLayer>(finalLayerName, std::move(device), m_canvasSize);
     group1->addChild(baseLayer);
 
+    // 捕获不可变 COW 原图金字塔（O(1) 零像素拷贝，后续所有图层编辑/裁切/调色均不影响原图快照）
+    m_originalImageSize = m_canvasSize;
+    m_originalPyramid = baseLayer->pyramid() ? baseLayer->pyramid()->cloneShallow() : nullptr;
+
     m_groups.push_back(group1);
     m_activeGroupId = group1->id();
     m_activeLayerId = baseLayer->id();
@@ -4450,6 +4454,7 @@ void Document::loadFromPaintDevice(
     m_history.setClean();
     ++m_visualRevision;
 
+    emit originalImageChanged();
     emit canvasSizeChanged(m_canvasSize);
     emit structureChanged();
     emit activeSelectionChanged(m_activeGroupId, m_activeLayerId);
@@ -4480,6 +4485,8 @@ void Document::resetWithDemoGroups()
 {
     m_history.clear();
     m_groups.clear();
+    m_originalImageSize = QSize();
+    m_originalPyramid.reset();
     m_autoColorPreview = AutoColorPreviewState{};
     m_colorGradingStack = algo::ColorGradingStack{};
     m_colorGradingPreviewLut = algo::AutoColorLut3D{};
@@ -4506,6 +4513,7 @@ void Document::resetWithDemoGroups()
     m_hasUnsavedEffectEdits = false;
     ++m_visualRevision;
 
+    emit originalImageChanged();
     emit structureChanged();
     emit activeSelectionChanged(m_activeGroupId, m_activeLayerId);
     emit autoColorPreviewChanged();
@@ -4562,11 +4570,42 @@ void Document::restoreProjectState(RestoredProjectState state)
 
     m_storageIndex = std::move(state.storageIndex);
 
+    // 恢复不可变原图快照；兼容旧版无 originalImage 字段的 .yhproj：回退取最底层非空栅格层作为原图
+    m_originalImageSize = QSize();
+    m_originalPyramid.reset();
+    if (state.originalPyramid && state.originalImageSize.isValid() && !state.originalImageSize.isEmpty()
+        && state.originalPyramid->baseDeviceForRead()
+        && state.originalPyramid->baseDeviceForRead()->allocatedTileCount() > 0) {
+        m_originalImageSize = state.originalImageSize;
+        m_originalPyramid = std::move(state.originalPyramid);
+    } else {
+        for (const auto& g : m_groups) {
+            if (!g) {
+                continue;
+            }
+            for (const auto& child : g->children()) {
+                if (child && child->type() == LayerType::Raster && child->hasVisualContent()) {
+                    const auto* raster = static_cast<const RasterLayer*>(child.get());
+                    if (raster->pyramid()) {
+                        m_originalPyramid = raster->pyramid()->cloneShallow();
+                        const QSize pyrSz = raster->pyramid()->baseSize();
+                        m_originalImageSize = (pyrSz.isValid() && !pyrSz.isEmpty()) ? pyrSz : m_canvasSize;
+                        break;
+                    }
+                }
+            }
+            if (m_originalPyramid) {
+                break;
+            }
+        }
+    }
+
     m_initialUnsaved = false;
     m_hasUnsavedEffectEdits = false;
     m_history.setClean();
     ++m_visualRevision;
 
+    emit originalImageChanged();
     emit canvasSizeChanged(m_canvasSize);
     emit structureChanged();
     emit activeSelectionChanged(m_activeGroupId, m_activeLayerId);
@@ -4575,6 +4614,15 @@ void Document::restoreProjectState(RestoredProjectState state)
     emit colorGradingChanged();
     emit dirtyRectChanged(QRect(QPoint(0, 0), m_canvasSize));
     emit modifiedChanged(isModified());
+}
+
+bool Document::hasOriginalImage() const noexcept
+{
+    return m_originalPyramid
+        && m_originalImageSize.isValid()
+        && !m_originalImageSize.isEmpty()
+        && m_originalPyramid->baseDeviceForRead()
+        && m_originalPyramid->baseDeviceForRead()->allocatedTileCount() > 0;
 }
 
 void Document::notifyStructureChanged(bool affectsVisuals)

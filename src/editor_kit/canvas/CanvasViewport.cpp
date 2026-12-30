@@ -8,7 +8,9 @@
 #include <QDragEnterEvent>
 #include <QDropEvent>
 #include <QFileInfo>
+#include <QLabel>
 #include <QMimeData>
+#include <QPushButton>
 #include <QResizeEvent>
 #include <QUrl>
 #include <QVBoxLayout>
@@ -19,12 +21,35 @@ CanvasViewport::CanvasViewport(QWidget* parent)
     : QWidget(parent)
 {
     setObjectName(QStringLiteral("canvasViewport"));
+    setProperty("role", QStringLiteral("canvasViewportFrame"));
     setAttribute(Qt::WA_StyledBackground, true);
     setAcceptDrops(true);
     setStyleSheet(QStringLiteral(R"(
-        QWidget#canvasViewport {
+        QWidget[role="canvasViewportFrame"] {
             background-color: #242424;
             border: 1px solid #3B3B3B;
+        }
+        QLabel#canvasCornerBadge {
+            background-color: rgba(24, 24, 24, 208);
+            color: #D8D8D8;
+            border: 1px solid #484848;
+            border-radius: 4px;
+            padding: 2px 8px;
+            font-size: 11px;
+            font-weight: 500;
+        }
+        QPushButton#canvasCloseButton {
+            background-color: rgba(26, 26, 26, 212);
+            color: #D0D0D0;
+            border: 1px solid #4D4D4D;
+            border-radius: 10px;
+            font-size: 12px;
+            padding: 0px;
+        }
+        QPushButton#canvasCloseButton:hover {
+            background-color: #B84242;
+            color: #FFFFFF;
+            border-color: #D45B5B;
         }
     )"));
 
@@ -35,10 +60,26 @@ CanvasViewport::CanvasViewport(QWidget* parent)
     m_surface = new RhiCanvasSurface(this);
     layout->addWidget(m_surface);
 
+    m_cornerBadge = new QLabel(this);
+    m_cornerBadge->setObjectName(QStringLiteral("canvasCornerBadge"));
+    m_cornerBadge->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    m_cornerBadge->setVisible(false);
+
+    m_closeButton = new QPushButton(QStringLiteral("×"), this);
+    m_closeButton->setObjectName(QStringLiteral("canvasCloseButton"));
+    m_closeButton->setToolTip(QStringLiteral("关闭此参考原图画布"));
+    m_closeButton->setFixedSize(20, 20);
+    m_closeButton->setCursor(Qt::PointingHandCursor);
+    m_closeButton->setVisible(false);
+    connect(m_closeButton, &QPushButton::clicked, this, &CanvasViewport::closeRequested);
+
     m_hud = new ViewportHudWidget(this);
     m_hud->raise();
 
-    connect(m_surface, &RhiCanvasSurface::viewChanged, this, &CanvasViewport::syncHud);
+    connect(m_surface, &RhiCanvasSurface::viewChanged, this, [this]() {
+        syncHud();
+        emit viewChanged();
+    });
     connect(m_surface, &RhiCanvasSurface::canvasColorSampled, this, &CanvasViewport::canvasColorSampled);
     connect(m_hud, &ViewportHudWidget::fitRequested, this, &CanvasViewport::fitToViewport);
     connect(m_hud, &ViewportHudWidget::actualPixelsRequested, this, &CanvasViewport::resetToActualPixels);
@@ -105,6 +146,41 @@ void CanvasViewport::setToolManager(ToolManager* toolManager)
     m_surface->setToolManager(toolManager);
 }
 
+void CanvasViewport::setReadOnly(bool readOnly)
+{
+    m_readOnly = readOnly;
+    m_surface->setReadOnly(readOnly);
+    setAcceptDrops(!readOnly);
+    if (m_hud) {
+        m_hud->setVisible(!readOnly);
+    }
+}
+
+bool CanvasViewport::isReadOnly() const noexcept
+{
+    return m_readOnly;
+}
+
+void CanvasViewport::setClosable(bool closable)
+{
+    m_closable = closable;
+    if (m_closeButton) {
+        m_closeButton->setVisible(closable);
+    }
+    repositionHud();
+}
+
+void CanvasViewport::setCornerBadgeText(const QString& text)
+{
+    if (!m_cornerBadge) {
+        return;
+    }
+    const QString trimmed = text.trimmed();
+    m_cornerBadge->setText(trimmed);
+    m_cornerBadge->setVisible(!trimmed.isEmpty());
+    repositionHud();
+}
+
 ViewportTransform* CanvasViewport::viewportTransform() const
 {
     return m_surface->viewportTransform();
@@ -123,6 +199,12 @@ void CanvasViewport::resetToActualPixels()
 void CanvasViewport::zoomByFactor(double factor)
 {
     m_surface->zoomByFactor(factor);
+}
+
+void CanvasViewport::applySyncedViewTransform(double zoom, const QPointF& panOffset)
+{
+    m_surface->applySyncedViewTransform(zoom, panOffset);
+    syncHud();
 }
 
 void CanvasViewport::requestRedraw()
@@ -202,11 +284,24 @@ void CanvasViewport::syncHud()
 
 void CanvasViewport::repositionHud()
 {
-    if (!m_hud) {
+    constexpr int kMargin = 10;
+    if (m_closeButton && m_closeButton->isVisible()) {
+        m_closeButton->move(std::max(kMargin, width() - m_closeButton->width() - kMargin), 8);
+        m_closeButton->raise();
+    }
+    if (m_cornerBadge && m_cornerBadge->isVisible()) {
+        const int rightReserve = (m_closeButton && m_closeButton->isVisible())
+            ? (m_closeButton->width() + kMargin * 2 + 6)
+            : (kMargin * 2);
+        m_cornerBadge->setMaximumWidth(std::max(44, width() - rightReserve));
+        m_cornerBadge->adjustSize();
+        m_cornerBadge->move(kMargin, 8);
+        m_cornerBadge->raise();
+    }
+    if (!m_hud || !m_hud->isVisible()) {
         return;
     }
     m_hud->adjustSize();
-    constexpr int kMargin = 10;
     const int x = kMargin;
     const int y = height() - m_hud->height() - kMargin;
     m_hud->move(x, std::max(kMargin, y));

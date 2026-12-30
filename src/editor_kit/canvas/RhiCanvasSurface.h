@@ -31,6 +31,8 @@ public:
     void setDocument(doc::Document* document);
     void setSceneAdapter(ICanvasSceneAdapter* adapter);
     void setToolManager(ToolManager* toolManager);
+    void setReadOnly(bool readOnly);
+    bool isReadOnly() const noexcept { return m_readOnly; }
     ViewportTransform* viewportTransform() noexcept { return &m_transform; }
     const ViewportTransform* viewportTransform() const noexcept { return &m_transform; }
 
@@ -38,6 +40,7 @@ public:
     void fitToViewport();
     void resetToActualPixels();
     void zoomByFactor(double factor);
+    void applySyncedViewTransform(double zoom, const QPointF& panOffset);
     void requestRedraw();
     void requestOverlayRedraw();
     void onSelectionChanged();
@@ -79,6 +82,7 @@ private:
     bool m_baseDirty = true;
     bool m_overlayDirty = true;
     bool m_autoFitOnResize = true;
+    bool m_readOnly = false;
     bool m_spacePressed = false;
     bool m_panning = false;
     QPointF m_lastPanPos;

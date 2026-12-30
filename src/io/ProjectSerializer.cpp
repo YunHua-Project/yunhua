@@ -529,6 +529,11 @@ DocumentSaveSnapshot ProjectSerializer::captureSnapshot(const doc::Document& doc
         snap.selectionMask = document.selection()->alphaDevice()->cloneShallow();
     }
 
+    if (document.hasOriginalImage() && document.originalPyramid() && document.originalPyramid()->baseDeviceForRead()) {
+        snap.originalImageSize = document.originalImageSize();
+        snap.originalImageDevice = document.originalPyramid()->baseDeviceForRead()->cloneShallow();
+    }
+
     // 毫秒级从 Mipmap 缩略层级生成 <= 512px 内嵌合成预览图（类 Photoshop PSD 预览）
     if (snap.canvasSize.isValid() && !snap.canvasSize.isEmpty() && document.hasVisibleContent()) {
         const int longest = std::max(snap.canvasSize.width(), snap.canvasSize.height());
@@ -620,13 +625,17 @@ bool ProjectSerializer::saveSnapshot(
     std::uint64_t totalTileRefs = 0;
     std::uint64_t rawPixelBytes = 0;
 
-    auto registerDevice = [&](const std::shared_ptr<const core::PaintDevice>& dev, LayerTileMapPlan& outPlan) {
+    auto registerDevice = [&](const std::shared_ptr<const core::PaintDevice>& dev,
+                              LayerTileMapPlan& outPlan,
+                              bool countInLayerTileStats = true) {
         if (!dev || dev->allocatedTileCount() == 0) {
             return;
         }
         outPlan.records.reserve(dev->allocatedTileCount());
         dev->forEachTile([&](core::TileCoord coord, const std::shared_ptr<core::Tile>& tile) {
-            ++totalTileRefs;
+            if (countInLayerTileStats) {
+                ++totalTileRefs;
+            }
             const std::uint64_t cid = tile->contentId();
             auto it = contentIdToBlobIndex.find(cid);
             std::uint32_t bIdx = 0;
@@ -663,6 +672,11 @@ bool ProjectSerializer::saveSnapshot(
     LayerTileMapPlan selectionTilePlan;
     if (snapshot.hasSelection && snapshot.selectionMask) {
         registerDevice(snapshot.selectionMask, selectionTilePlan);
+    }
+
+    LayerTileMapPlan originalImageTilePlan;
+    if (snapshot.originalImageSize.isValid() && !snapshot.originalImageSize.isEmpty() && snapshot.originalImageDevice) {
+        registerDevice(snapshot.originalImageDevice, originalImageTilePlan, /*countInLayerTileStats=*/false);
     }
 
     // 2. 判断是否满足「毫秒级增量追加提交」条件（SaveMode::Auto + 磁盘文件会话/代际完全吻合 + 死区比例受控）
@@ -924,6 +938,20 @@ bool ProjectSerializer::saveSnapshot(
             selObj[QStringLiteral("tileCount")] = static_cast<qint64>(selectionTilePlan.records.size());
             selObj[QStringLiteral("tileMapBlobIndex")] = static_cast<qint64>(selMapIdx);
             manifest[QStringLiteral("selection")] = selObj;
+        }
+
+        // 5.3b 不可变原图对照快照元数据与分块映射
+        if (snapshot.originalImageSize.isValid() && !snapshot.originalImageSize.isEmpty() && !originalImageTilePlan.records.empty()) {
+            std::uint32_t origMapIdx = 0xFFFFFFFFU;
+            if (!writeTileMapBlob(originalImageTilePlan, origMapIdx)) {
+                return false;
+            }
+            QJsonObject origObj;
+            origObj[QStringLiteral("width")] = snapshot.originalImageSize.width();
+            origObj[QStringLiteral("height")] = snapshot.originalImageSize.height();
+            origObj[QStringLiteral("tileCount")] = static_cast<qint64>(originalImageTilePlan.records.size());
+            origObj[QStringLiteral("tileMapBlobIndex")] = static_cast<qint64>(origMapIdx);
+            manifest[QStringLiteral("originalImage")] = origObj;
         }
 
         // 5.4 24 色卡自动校色非破坏性 3D LUT 预览状态
@@ -1487,6 +1515,24 @@ bool ProjectSerializer::loadProjectToState(
         }
     }
 
+    // 不可变原图对照快照
+    std::vector<TileMapRecordV2> originalImageRecords;
+    std::shared_ptr<core::PaintDevice> originalImageDev;
+    if (manifest.contains(QStringLiteral("originalImage"))) {
+        const QJsonObject origObj = manifest[QStringLiteral("originalImage")].toObject();
+        const QSize origSz(
+            std::max(0, origObj[QStringLiteral("width")].toInt(0)),
+            std::max(0, origObj[QStringLiteral("height")].toInt(0)));
+        if (origObj.contains(QStringLiteral("tileMapBlobIndex")) && origSz.isValid() && !origSz.isEmpty()) {
+            const std::uint32_t mapIdx = static_cast<std::uint32_t>(origObj[QStringLiteral("tileMapBlobIndex")].toInteger(-1));
+            if (!readTileMapRecords(mapIdx, originalImageRecords)) {
+                return false;
+            }
+            outState.originalImageSize = origSz;
+            originalImageDev = std::make_shared<core::PaintDevice>(core::PixelFormat::Rgba8Premul);
+        }
+    }
+
     // 自动校色 3D LUT 预览状态
     if (manifest.contains(QStringLiteral("autoColorPreview"))) {
         const QJsonObject autoObj = manifest[QStringLiteral("autoColorPreview")].toObject();
@@ -1649,6 +1695,19 @@ bool ProjectSerializer::loadProjectToState(
                 outState.selectionMask->setTile(core::TileCoord{rec.tx, rec.ty}, decodedTiles[rec.blobIndex]);
             }
         }
+    }
+
+    if (originalImageDev && !originalImageRecords.empty()
+        && outState.originalImageSize.isValid() && !outState.originalImageSize.isEmpty()) {
+        originalImageDev->reserveTiles(originalImageRecords.size());
+        for (const auto& rec : originalImageRecords) {
+            if (decodedTiles[rec.blobIndex]) {
+                originalImageDev->setTile(core::TileCoord{rec.tx, rec.ty}, decodedTiles[rec.blobIndex]);
+            }
+        }
+        auto origPyr = std::make_shared<core::TiledPyramid>(std::move(originalImageDev));
+        origPyr->rebuildAll(outState.originalImageSize);
+        outState.originalPyramid = std::move(origPyr);
     }
 
     outState.storageIndex = std::move(loadedIndex);

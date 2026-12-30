@@ -93,6 +93,10 @@ struct DocumentSaveSnapshot {
     doc::AutoColorPreviewState autoColorPreview;
     algo::ColorGradingStack colorGradingStack;
 
+    // 不可变原图对照快照（O(1) COW 共享，未改动像素时不额外增加磁盘分块）
+    QSize originalImageSize;
+    std::shared_ptr<const core::PaintDevice> originalImageDevice;
+
     // 预生成缩略图（<= 512px RGBA8Premul，供快速预览与文件浏览器秒开）
     QSize previewSize;
     std::vector<std::uint8_t> previewRgba8Premul;

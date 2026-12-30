@@ -124,6 +124,9 @@ void RhiCanvasSurface::setToolManager(ToolManager* toolManager)
     m_toolManager = toolManager;
     if (m_toolManager) {
         connect(m_toolManager, &ToolManager::activeToolChanged, this, [this](ToolId) {
+            if (m_readOnly) {
+                return;
+            }
             if (ITool* tool = m_toolManager->activeTool()) {
                 setCursor(tool->cursor());
             } else {
@@ -134,20 +137,42 @@ void RhiCanvasSurface::setToolManager(ToolManager* toolManager)
     }
 }
 
+void RhiCanvasSurface::setReadOnly(bool readOnly)
+{
+    if (m_readOnly == readOnly) {
+        return;
+    }
+    m_readOnly = readOnly;
+    if (m_readOnly) {
+        m_autoFitOnResize = false;
+        m_canvasColorSampleMode = false;
+        m_samplingCanvasColor = false;
+        m_canvasPreviewOverlay = QImage();
+        if (!m_panning && !m_spacePressed) {
+            unsetCursor();
+        }
+    }
+    requestOverlayRedraw();
+}
+
 void RhiCanvasSurface::setCanvasSize(const QSize& size)
 {
     m_transform.setCanvasSize(size);
-    m_autoFitOnResize = true;
-    if (width() > 20 && height() > 20) {
-        m_transform.fitToViewport(24.0);
+    if (!m_readOnly) {
+        m_autoFitOnResize = true;
+        if (width() > 20 && height() > 20) {
+            m_transform.fitToViewport(24.0);
+        }
     }
     requestRedraw();
-    emit viewChanged();
+    if (!m_readOnly) {
+        emit viewChanged();
+    }
 }
 
 void RhiCanvasSurface::fitToViewport()
 {
-    m_autoFitOnResize = true;
+    m_autoFitOnResize = !m_readOnly;
     if (width() > 20 && height() > 20) {
         m_transform.fitToViewport(24.0);
     }
@@ -169,6 +194,14 @@ void RhiCanvasSurface::zoomByFactor(double factor)
     m_transform.zoomAroundScreenPoint(factor, QPointF(width() * 0.5, height() * 0.5));
     requestRedraw();
     emit viewChanged();
+}
+
+void RhiCanvasSurface::applySyncedViewTransform(double zoom, const QPointF& panOffset)
+{
+    m_autoFitOnResize = false;
+    m_transform.setZoom(zoom);
+    m_transform.setPanOffset(panOffset);
+    requestRedraw();
 }
 
 void RhiCanvasSurface::requestRedraw()
@@ -272,32 +305,34 @@ void RhiCanvasSurface::render(QRhiCommandBuffer* cb)
             logicalCanvasRect.width() * dpr,
             logicalCanvasRect.height() * dpr);
 
-        if (!m_canvasPreviewOverlay.isNull()) {
-            QPainter ov(&m_frameBuffer);
-            ov.setClipRect(physCanvasRect);
-            ov.setRenderHint(QPainter::SmoothPixmapTransform, true);
-            ov.drawImage(physCanvasRect, m_canvasPreviewOverlay);
-        }
+        if (!m_readOnly) {
+            if (!m_canvasPreviewOverlay.isNull()) {
+                QPainter ov(&m_frameBuffer);
+                ov.setClipRect(physCanvasRect);
+                ov.setRenderHint(QPainter::SmoothPixmapTransform, true);
+                ov.drawImage(physCanvasRect, m_canvasPreviewOverlay);
+            }
 
-        const bool suppressAnts = m_canvasColorSampleMode
-            || !m_canvasPreviewOverlay.isNull()
-            || (m_toolManager && m_toolManager->activeTool()
-                && m_toolManager->activeTool()->suppressesMarchingAnts());
-        if (!suppressAnts && m_document && !m_document->selection()->isEmpty()) {
-            rebuildMarchingAntsCache(physCanvasRect, pixelSize);
-            drawMarchingAnts(m_frameBuffer);
-        }
+            const bool suppressAnts = m_canvasColorSampleMode
+                || !m_canvasPreviewOverlay.isNull()
+                || (m_toolManager && m_toolManager->activeTool()
+                    && m_toolManager->activeTool()->suppressesMarchingAnts());
+            if (!suppressAnts && m_document && !m_document->selection()->isEmpty()) {
+                rebuildMarchingAntsCache(physCanvasRect, pixelSize);
+                drawMarchingAnts(m_frameBuffer);
+            }
 
-        if (!m_canvasColorSampleMode && m_toolManager) {
-            if (ITool* tool = m_toolManager->activeTool()) {
+            if (!m_canvasColorSampleMode && m_toolManager) {
+                if (ITool* tool = m_toolManager->activeTool()) {
+                    QPainter overlayPainter(&m_frameBuffer);
+                    overlayPainter.scale(dpr, dpr);
+                    tool->paintOverlay(overlayPainter, m_toolManager->context());
+                }
+            } else if (m_sceneAdapter) {
                 QPainter overlayPainter(&m_frameBuffer);
                 overlayPainter.scale(dpr, dpr);
-                tool->paintOverlay(overlayPainter, m_toolManager->context());
+                m_sceneAdapter->paintOverlay(overlayPainter, m_transform);
             }
-        } else if (m_sceneAdapter) {
-            QPainter overlayPainter(&m_frameBuffer);
-            overlayPainter.scale(dpr, dpr);
-            m_sceneAdapter->paintOverlay(overlayPainter, m_transform);
         }
         m_overlayDirty = false;
     }
@@ -320,11 +355,13 @@ void RhiCanvasSurface::resizeEvent(QResizeEvent* event)
 {
     QRhiWidget::resizeEvent(event);
     m_transform.setViewportSize(event->size());
-    if (m_autoFitOnResize && event->size().width() > 20 && event->size().height() > 20) {
+    if (!m_readOnly && m_autoFitOnResize && event->size().width() > 20 && event->size().height() > 20) {
         m_transform.fitToViewport(24.0);
     }
     requestRedraw();
-    emit viewChanged();
+    if (!m_readOnly) {
+        emit viewChanged();
+    }
 }
 
 void RhiCanvasSurface::wheelEvent(QWheelEvent* event)
@@ -378,6 +415,11 @@ void RhiCanvasSurface::mousePressEvent(QMouseEvent* event)
         return;
     }
 
+    if (m_readOnly) {
+        event->ignore();
+        return;
+    }
+
     if (m_canvasColorSampleMode) {
         if (event->button() == Qt::LeftButton) {
             m_samplingCanvasColor = true;
@@ -414,6 +456,11 @@ void RhiCanvasSurface::mouseMoveEvent(QMouseEvent* event)
         requestRedraw();
         emit viewChanged();
         event->accept();
+        return;
+    }
+
+    if (m_readOnly) {
+        event->ignore();
         return;
     }
 
@@ -457,6 +504,10 @@ void RhiCanvasSurface::mouseMoveEvent(QMouseEvent* event)
 
 void RhiCanvasSurface::mouseDoubleClickEvent(QMouseEvent* event)
 {
+    if (m_readOnly) {
+        event->ignore();
+        return;
+    }
     if (m_canvasColorSampleMode) {
         event->accept();
         return;
@@ -485,6 +536,8 @@ void RhiCanvasSurface::mouseReleaseEvent(QMouseEvent* event)
         m_panning = false;
         if (m_spacePressed) {
             setCursor(Qt::OpenHandCursor);
+        } else if (m_readOnly) {
+            unsetCursor();
         } else if (m_canvasColorSampleMode) {
             setCursor(Qt::CrossCursor);
         } else if (m_toolManager && m_toolManager->activeTool()) {
@@ -493,6 +546,11 @@ void RhiCanvasSurface::mouseReleaseEvent(QMouseEvent* event)
             unsetCursor();
         }
         event->accept();
+        return;
+    }
+
+    if (m_readOnly) {
+        event->ignore();
         return;
     }
 
@@ -530,6 +588,10 @@ void RhiCanvasSurface::keyPressEvent(QKeyEvent* event)
         event->accept();
         return;
     }
+    if (m_readOnly) {
+        QRhiWidget::keyPressEvent(event);
+        return;
+    }
     if (event->key() == Qt::Key_Alt && !event->isAutoRepeat()) {
         requestOverlayRedraw();
     }
@@ -561,7 +623,9 @@ void RhiCanvasSurface::keyReleaseEvent(QKeyEvent* event)
     if (event->key() == Qt::Key_Space && !event->isAutoRepeat()) {
         m_spacePressed = false;
         if (!m_panning) {
-            if (m_canvasColorSampleMode) {
+            if (m_readOnly) {
+                unsetCursor();
+            } else if (m_canvasColorSampleMode) {
                 setCursor(Qt::CrossCursor);
             } else if (m_toolManager && m_toolManager->activeTool()) {
                 setCursor(m_toolManager->activeTool()->cursor());
@@ -570,6 +634,10 @@ void RhiCanvasSurface::keyReleaseEvent(QKeyEvent* event)
             }
         }
         event->accept();
+        return;
+    }
+    if (m_readOnly) {
+        QRhiWidget::keyReleaseEvent(event);
         return;
     }
     if (event->key() == Qt::Key_Alt && !event->isAutoRepeat()) {

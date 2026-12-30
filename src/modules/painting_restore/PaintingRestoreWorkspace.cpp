@@ -8,6 +8,7 @@
 #include "algo/matting/AlphaMattingOps.h"
 #include "core/AppSettings.h"
 #include "core/PaintDevice.h"
+#include "core/TiledPyramid.h"
 #include "document/Document.h"
 #include "editor_kit/ColorService.h"
 #include "editor_kit/canvas/CanvasViewport.h"
@@ -32,6 +33,7 @@
 #include "editor_kit/widgets/ReferenceColorCardDialog.h"
 #include "io/ImageCodecService.h"
 #include "io/ProjectSerializer.h"
+#include "modules/painting_restore/OriginalPaintingSceneAdapter.h"
 
 #include <QAction>
 #include <QApplication>
@@ -63,6 +65,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSpinBox>
+#include <QSplitter>
 #include <QStandardPaths>
 #include <QTimer>
 #include <QUrl>
@@ -725,10 +728,26 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
         m_colorService,
         m_canvasViewport->viewportTransform()
     });
+    m_originalSceneAdapter = new OriginalPaintingSceneAdapter(this);
+    m_originalSceneAdapter->setDocument(m_document);
+    m_originalCanvasViewport->setSceneAdapter(m_originalSceneAdapter);
+
     m_canvasViewport->setDocument(m_document);
     m_canvasViewport->setToolManager(m_toolManager);
     m_groupStrip->setDocument(m_document);
     m_inspector->setDocument(m_document);
+
+    // 多画布同步：主原图、全部追加参考原图与右侧可编辑修复画布共享缩放、滚动与平移
+    connect(m_canvasViewport, &editor::CanvasViewport::viewChanged, this, [this]() {
+        syncAllCanvasViewsFrom(m_canvasViewport);
+    });
+    connect(m_originalCanvasViewport, &editor::CanvasViewport::viewChanged, this, [this]() {
+        syncAllCanvasViewsFrom(m_originalCanvasViewport);
+    });
+    connect(m_document, &doc::Document::originalImageChanged, this, [this]() {
+        syncAllCanvasViewsFrom(m_canvasViewport);
+    });
+    syncAllCanvasViewsFrom(m_canvasViewport);
 
     if (auto* cropTool = dynamic_cast<editor::CropTool*>(m_toolManager->tool(editor::ToolId::Crop))) {
         m_inspector->setCropTool(cropTool);
@@ -873,16 +892,28 @@ PaintingRestoreWorkspace::PaintingRestoreWorkspace(QWidget* parent)
                 this, &PaintingRestoreWorkspace::onHdCompareOriginalChanged);
     }
 
-    connect(m_canvasViewport, &editor::CanvasViewport::imageFileDropped, this, [this](const QString& path) {
-        QString err;
-        if (QFileInfo(path).suffix().compare(QStringLiteral("yhproj"), Qt::CaseInsensitive) == 0) {
-            if (!openProjectFile(path, &err)) {
-                QMessageBox::warning(this, QStringLiteral("打开项目失败"), err);
-            }
+    connect(m_canvasViewport, &editor::CanvasViewport::imageFilesDropped, this, [this](const QStringList& paths) {
+        if (paths.isEmpty()) {
             return;
         }
-        if (!openImageFile(path, &err)) {
-            QMessageBox::warning(this, QStringLiteral("打开图片失败"), err);
+        for (const QString& path : paths) {
+            if (QFileInfo(path).suffix().compare(QStringLiteral("yhproj"), Qt::CaseInsensitive) == 0) {
+                QString err;
+                if (!openProjectFile(path, &err)) {
+                    QMessageBox::warning(this, QStringLiteral("打开项目失败"), err);
+                }
+                return;
+            }
+        }
+        QStringList failedErrors;
+        for (const QString& path : paths) {
+            QString err;
+            if (!openImageOrReferenceFile(path, &err)) {
+                failedErrors.append(QStringLiteral("%1: %2").arg(QFileInfo(path).fileName(), err));
+            }
+        }
+        if (!failedErrors.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("打开图片失败"), failedErrors.join(QStringLiteral("\n")));
         }
     });
 
@@ -1477,12 +1508,31 @@ void PaintingRestoreWorkspace::setupUi()
     m_inspector = new editor::PropertyInspectorPanel(topArea);
     m_inspector->setFixedWidth(270);
 
-    m_canvasViewport = new editor::CanvasViewport(topArea);
+    // 中央多画布容器：左侧主原图 + 可动态追加的只读参考原图画布 + 右侧完整可编辑修复画布（支持拖动手柄自由缩放与同步浏览）
+    m_canvasSplitter = new QSplitter(Qt::Horizontal, topArea);
+    m_canvasSplitter->setObjectName(QStringLiteral("paintingCanvasSplitter"));
+    m_canvasSplitter->setChildrenCollapsible(false);
+    m_canvasSplitter->setHandleWidth(4);
+
+    m_originalCanvasViewport = new editor::CanvasViewport(m_canvasSplitter);
+    m_originalCanvasViewport->setObjectName(QStringLiteral("originalCanvasViewport"));
+    m_originalCanvasViewport->setReadOnly(true);
+    m_originalCanvasViewport->setClosable(false);
+    m_originalCanvasViewport->setCornerBadgeText(QStringLiteral("原图"));
+    m_originalCanvasViewport->setMinimumWidth(80);
+
+    m_canvasViewport = new editor::CanvasViewport(m_canvasSplitter);
+    m_canvasViewport->setCornerBadgeText(QStringLiteral("修复画布"));
+    m_canvasViewport->setMinimumWidth(120);
+
+    m_canvasSplitter->addWidget(m_originalCanvasViewport);
+    m_canvasSplitter->addWidget(m_canvasViewport);
+    redistributeCanvasSplitterSizes();
 
     QWidget* rightPanel = createRightToolPanel();
 
     topLayout->addWidget(m_inspector);
-    topLayout->addWidget(m_canvasViewport, 1);
+    topLayout->addWidget(m_canvasSplitter, 1);
     topLayout->addWidget(rightPanel);
 
     // 下半区域：横向组 + 图层缩略图条
@@ -1614,6 +1664,12 @@ void PaintingRestoreWorkspace::applyStyleSheet()
         QWidget#paintingRestoreWorkspace, QWidget#paintingTopArea {
             background-color: #191919;
         }
+        QSplitter#paintingCanvasSplitter::handle {
+            background-color: #363636;
+        }
+        QSplitter#paintingCanvasSplitter::handle:hover {
+            background-color: #5294E2;
+        }
         QWidget#rightToolPanel {
             background-color: #303030;
             border: 1px solid #414141;
@@ -1676,6 +1732,241 @@ void PaintingRestoreWorkspace::syncToolButtons(editor::ToolId activeId)
     for (const auto& [id, btn] : m_toolButtons) {
         btn->setChecked(id == activeId);
     }
+}
+
+void PaintingRestoreWorkspace::syncCanvasView(
+    editor::CanvasViewport* source,
+    editor::CanvasViewport* target)
+{
+    if (!source || !target || source == target) {
+        return;
+    }
+    const editor::ViewportTransform* srcVt = source->viewportTransform();
+    const editor::ViewportTransform* dstVt = target->viewportTransform();
+    if (!srcVt || !dstVt) {
+        return;
+    }
+
+    const QSize srcCanvas = srcVt->canvasSize();
+    const QSize dstCanvas = dstVt->canvasSize();
+    double targetZoom = srcVt->zoom();
+    QPointF targetPan = srcVt->panOffset();
+
+    // 当各画布尺寸因参考图分辨率不同或高清超分/裁切/画布大小调整而不同时，按面积尺度比例保持同步缩放与相对中心对齐
+    if (srcCanvas.isValid() && !srcCanvas.isEmpty()
+        && dstCanvas.isValid() && !dstCanvas.isEmpty()
+        && srcCanvas != dstCanvas) {
+        const double srcArea = static_cast<double>(srcCanvas.width()) * static_cast<double>(srcCanvas.height());
+        const double dstArea = static_cast<double>(dstCanvas.width()) * static_cast<double>(dstCanvas.height());
+        const double areaScale = std::sqrt(srcArea / std::max(1.0, dstArea));
+        targetZoom = std::clamp(
+            srcVt->zoom() * areaScale,
+            editor::ViewportTransform::kMinZoom,
+            editor::ViewportTransform::kMaxZoom);
+
+        const double srcSpanX = static_cast<double>(srcCanvas.width()) * srcVt->zoom();
+        const double srcSpanY = static_cast<double>(srcCanvas.height()) * srcVt->zoom();
+        const double dstSpanX = static_cast<double>(dstCanvas.width()) * targetZoom;
+        const double dstSpanY = static_cast<double>(dstCanvas.height()) * targetZoom;
+        if (srcSpanX > 1e-6 && srcSpanY > 1e-6) {
+            targetPan = QPointF(
+                srcVt->panOffset().x() * (dstSpanX / srcSpanX),
+                srcVt->panOffset().y() * (dstSpanY / srcSpanY));
+        }
+    }
+
+    target->applySyncedViewTransform(targetZoom, targetPan);
+}
+
+void PaintingRestoreWorkspace::syncAllCanvasViewsFrom(editor::CanvasViewport* source)
+{
+    if (m_syncingCanvasViews || !source) {
+        return;
+    }
+    m_syncingCanvasViews = true;
+    if (m_canvasViewport && m_canvasViewport != source) {
+        syncCanvasView(source, m_canvasViewport);
+    }
+    if (m_originalCanvasViewport && m_originalCanvasViewport != source) {
+        syncCanvasView(source, m_originalCanvasViewport);
+    }
+    for (const auto& entry : m_referenceCanvases) {
+        if (entry.viewport && entry.viewport != source) {
+            syncCanvasView(source, entry.viewport);
+        }
+    }
+    m_syncingCanvasViews = false;
+}
+
+void PaintingRestoreWorkspace::redistributeCanvasSplitterSizes()
+{
+    if (!m_canvasSplitter) {
+        return;
+    }
+    const int count = m_canvasSplitter->count();
+    if (count <= 0) {
+        return;
+    }
+    for (int i = 0; i < count; ++i) {
+        m_canvasSplitter->setStretchFactor(i, 1);
+    }
+    const int totalW = std::max(count * 200, m_canvasSplitter->width());
+    const int baseW = totalW / count;
+    QList<int> sizes;
+    sizes.reserve(count);
+    int remaining = totalW;
+    for (int i = 0; i < count; ++i) {
+        const int w = (i + 1 == count) ? std::max(1, remaining) : std::max(1, baseW);
+        sizes.append(w);
+        remaining -= w;
+    }
+    m_canvasSplitter->setSizes(sizes);
+}
+
+bool PaintingRestoreWorkspace::hasActiveEditingProject() const
+{
+    return m_document
+        && (m_document->hasOriginalImage()
+            || m_document->hasVisibleContent()
+            || !m_document->filePath().isEmpty());
+}
+
+editor::CanvasViewport* PaintingRestoreWorkspace::referenceCanvasViewportAt(int index) const
+{
+    if (index < 0 || index >= static_cast<int>(m_referenceCanvases.size())) {
+        return nullptr;
+    }
+    return m_referenceCanvases[static_cast<std::size_t>(index)].viewport;
+}
+
+ReferenceImageSceneAdapter* PaintingRestoreWorkspace::referenceSceneAdapterAt(int index) const
+{
+    if (index < 0 || index >= static_cast<int>(m_referenceCanvases.size())) {
+        return nullptr;
+    }
+    return m_referenceCanvases[static_cast<std::size_t>(index)].adapter;
+}
+
+bool PaintingRestoreWorkspace::openImageOrReferenceFile(const QString& filePath, QString* errorOut)
+{
+    if (hasActiveEditingProject()) {
+        return openReferenceImageFile(filePath, errorOut);
+    }
+    return openImageFile(filePath, errorOut);
+}
+
+bool PaintingRestoreWorkspace::openReferenceImageFile(const QString& filePath, QString* errorOut)
+{
+    if (filePath.trimmed().isEmpty() || !m_canvasSplitter) {
+        if (errorOut) {
+            *errorOut = QStringLiteral("无效的参考图像路径。");
+        }
+        return false;
+    }
+
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const io::ImageDeviceLoadResult res = io::ImageCodecService::loadImageToDevice(filePath);
+    if (!res.ok) {
+        QApplication::restoreOverrideCursor();
+        if (errorOut) {
+            *errorOut = res.errorMessage;
+        }
+        return false;
+    }
+
+    auto pyramid = std::make_shared<core::TiledPyramid>(res.device);
+    pyramid->rebuildAll(res.imageSize);
+
+    const QString baseName = QFileInfo(filePath).completeBaseName().trimmed();
+    m_lastDialogDir = QFileInfo(filePath).absolutePath();
+
+    auto* adapter = new ReferenceImageSceneAdapter(this);
+    adapter->setImage(pyramid, res.imageSize, baseName, filePath);
+
+    auto* vp = new editor::CanvasViewport();
+    vp->setObjectName(QStringLiteral("referenceCanvasViewport_%1").arg(++m_referenceCanvasSeq));
+    vp->setReadOnly(true);
+    vp->setClosable(true);
+    vp->setMinimumWidth(80);
+    vp->setCornerBadgeText(baseName.isEmpty()
+        ? QStringLiteral("原图")
+        : QStringLiteral("原图 · %1").arg(baseName));
+    vp->setSceneAdapter(adapter);
+
+    connect(vp, &editor::CanvasViewport::viewChanged, this, [this, vp]() {
+        syncAllCanvasViewsFrom(vp);
+    });
+    connect(vp, &editor::CanvasViewport::closeRequested, this, [this, vp]() {
+        for (std::size_t i = 0; i < m_referenceCanvases.size(); ++i) {
+            if (m_referenceCanvases[i].viewport == vp) {
+                removeReferenceCanvasAt(static_cast<int>(i));
+                return;
+            }
+        }
+    });
+
+    const int editableIdx = m_canvasSplitter->indexOf(m_canvasViewport);
+    const int insertIdx = (editableIdx >= 0) ? editableIdx : m_canvasSplitter->count();
+    m_canvasSplitter->insertWidget(insertIdx, vp);
+    if (m_canvasSplitter->isVisible()) {
+        vp->show();
+    }
+    m_referenceCanvases.push_back(ReferenceCanvasEntry{adapter, vp});
+
+    redistributeCanvasSplitterSizes();
+    syncAllCanvasViewsFrom(m_canvasViewport);
+    QApplication::restoreOverrideCursor();
+    return true;
+}
+
+void PaintingRestoreWorkspace::removeReferenceCanvasAt(int index)
+{
+    if (index < 0 || index >= static_cast<int>(m_referenceCanvases.size())) {
+        return;
+    }
+    const ReferenceCanvasEntry entry = m_referenceCanvases[static_cast<std::size_t>(index)];
+    m_referenceCanvases.erase(m_referenceCanvases.begin() + index);
+
+    if (entry.viewport) {
+        disconnect(entry.viewport, nullptr, this, nullptr);
+        entry.viewport->setSceneAdapter(nullptr);
+        entry.viewport->hide();
+        entry.viewport->setParent(nullptr);
+        entry.viewport->deleteLater();
+    }
+    if (entry.adapter) {
+        disconnect(entry.adapter, nullptr, this, nullptr);
+        entry.adapter->deleteLater();
+    }
+
+    redistributeCanvasSplitterSizes();
+    syncAllCanvasViewsFrom(m_canvasViewport);
+}
+
+void PaintingRestoreWorkspace::clearReferenceCanvases()
+{
+    if (m_referenceCanvases.empty()) {
+        return;
+    }
+    const std::vector<ReferenceCanvasEntry> entries = std::move(m_referenceCanvases);
+    m_referenceCanvases.clear();
+
+    for (const auto& entry : entries) {
+        if (entry.viewport) {
+            disconnect(entry.viewport, nullptr, this, nullptr);
+            entry.viewport->setSceneAdapter(nullptr);
+            entry.viewport->hide();
+            entry.viewport->setParent(nullptr);
+            entry.viewport->deleteLater();
+        }
+        if (entry.adapter) {
+            disconnect(entry.adapter, nullptr, this, nullptr);
+            entry.adapter->deleteLater();
+        }
+    }
+
+    redistributeCanvasSplitterSizes();
+    syncAllCanvasViewsFrom(m_canvasViewport);
 }
 
 QString PaintingRestoreWorkspace::defaultDialogDirectory() const
@@ -1767,6 +2058,7 @@ bool PaintingRestoreWorkspace::openImageFile(const QString& filePath, QString* e
         return false;
     }
 
+    clearReferenceCanvases();
     const QString layerName = QFileInfo(filePath).completeBaseName();
     m_lastDialogDir = QFileInfo(filePath).absolutePath();
     m_document->setDpi(res.dpi);
@@ -1804,6 +2096,27 @@ bool PaintingRestoreWorkspace::placeImageAsLayer(const QString& filePath, QStrin
 
 void PaintingRestoreWorkspace::onOpenImage()
 {
+    if (hasActiveEditingProject()) {
+        const QStringList paths = QFileDialog::getOpenFileNames(
+            this, QStringLiteral("打开参考原图"), defaultDialogDirectory(), io::ImageCodecService::supportedOpenFilter());
+        if (paths.isEmpty()) {
+            return;
+        }
+
+        m_lastDialogDir = QFileInfo(paths.last()).absolutePath();
+        QStringList failedErrors;
+        for (const QString& path : paths) {
+            QString err;
+            if (!openReferenceImageFile(path, &err)) {
+                failedErrors.append(QStringLiteral("%1: %2").arg(QFileInfo(path).fileName(), err));
+            }
+        }
+        if (!failedErrors.isEmpty()) {
+            QMessageBox::warning(this, QStringLiteral("打开参考原图失败"), failedErrors.join(QStringLiteral("\n")));
+        }
+        return;
+    }
+
     const QString path = QFileDialog::getOpenFileName(
         this, QStringLiteral("打开图片"), defaultDialogDirectory(), io::ImageCodecService::supportedOpenFilter());
     if (path.isEmpty()) {
@@ -1872,6 +2185,7 @@ bool PaintingRestoreWorkspace::openProjectFile(const QString& filePath, QString*
         return false;
     }
 
+    clearReferenceCanvases();
     m_lastDialogDir = QFileInfo(filePath).absolutePath();
     m_colorGradingHistogramDirty = true;
 

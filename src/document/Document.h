@@ -93,6 +93,8 @@ struct RestoredProjectState {
     QRect selectionBounds;
     AutoColorPreviewState autoColorPreview;
     algo::ColorGradingStack colorGradingStack;
+    QSize originalImageSize;
+    std::shared_ptr<core::TiledPyramid> originalPyramid;
     std::shared_ptr<const void> storageIndex;
 };
 
@@ -142,6 +144,11 @@ public:
     // 视觉内容版本号（仅在画布像素视觉可能变化时递增，用于 GPU 视口缓存精确命中）
     std::uint64_t visualRevision() const noexcept { return m_visualRevision; }
     bool hasVisibleContent() const noexcept { return m_projection.hasVisibleContent(*this); }
+
+    // 打开图片/工程时捕获的不可变原图 COW 快照（供左侧只读对照画布永远显示原图，零额外像素内存占用）
+    bool hasOriginalImage() const noexcept;
+    QSize originalImageSize() const noexcept { return m_originalImageSize; }
+    std::shared_ptr<const core::TiledPyramid> originalPyramid() const noexcept { return m_originalPyramid; }
 
     HistoryManager* history() noexcept { return &m_history; }
     const HistoryManager* history() const noexcept { return &m_history; }
@@ -384,6 +391,7 @@ public:
 
 signals:
     void canvasSizeChanged(const QSize& size);
+    void originalImageChanged();
     void structureChanged();
     void nodePropertyChanged(const QUuid& nodeId);
     void activeSelectionChanged(const QUuid& groupId, const QUuid& layerId);
@@ -433,6 +441,9 @@ private:
     QUuid m_activeLayerId;
     int m_groupCounter = 0;
     int m_layerCounter = 0;
+
+    QSize m_originalImageSize;
+    std::shared_ptr<core::TiledPyramid> m_originalPyramid;
 
     SelectionMask m_selection;
     HistoryManager m_history;
